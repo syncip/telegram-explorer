@@ -204,9 +204,9 @@ func TestLiveSession(t *testing.T) {
 	if old := e.liveJoin(id, "D"); old.Doc != "Hallo du\nWelt!" {
 		t.Fatalf("old id: %+v", old)
 	}
-	// Broken changes are refused.
+	// Broken changes are refused, and the client is told to start over.
 	c := e.liveJoin(newID, "C")
-	if res, _ := e.do("POST", fmt.Sprintf("/api/live/%d/push", newID), map[string]any{"epoch": c.Epoch, "clientID": "C", "version": 0, "updates": []json.RawMessage{json.RawMessage(`[3]`)}}); res.StatusCode != 400 {
+	if res, _ := e.do("POST", fmt.Sprintf("/api/live/%d/push", newID), map[string]any{"epoch": c.Epoch, "clientID": "C", "version": 0, "updates": []json.RawMessage{json.RawMessage(`[3]`)}}); res.StatusCode != 409 {
 		t.Fatalf("bad change: %d", res.StatusCode)
 	}
 }

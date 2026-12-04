@@ -99,6 +99,20 @@ const peersTheme = EditorView.baseTheme({
 
 // The session -------------------------------------------------------------
 
+/** The smallest single change that turns text a into text b. */
+function difference(a, b) {
+  let start = 0
+  while (start < a.length && start < b.length && a[start] === b[start]) start++
+  let end = 0
+  while (end < a.length - start && end < b.length - start && a[a.length - 1 - end] === b[b.length - 1 - end]) end++
+  // Never cut an emoji or other character of two UTF-16 units in half.
+  const high = (c) => c >= 0xd800 && c <= 0xdbff
+  const low = (c) => c >= 0xdc00 && c <= 0xdfff
+  if (start > 0 && high(a.charCodeAt(start - 1))) start--
+  if (end > 0 && low(a.charCodeAt(a.length - end))) end--
+  return { from: start, to: a.length - end, insert: b.slice(start, b.length - end) }
+}
+
 /**
  * Joins the live session of a file. make(doc, extensions) builds the editor
  * state; the session adds its own extensions and drives the view returned by
@@ -116,6 +130,8 @@ export async function joinLive(nodeId, { name, onstatus, onconflict }) {
   let closed = false
   let online = true
   let pushing = false
+  let pushAgain = false
+  let rejoining = null
   let presenceTimer = 0
   let status = { online: true }
 
@@ -151,13 +167,7 @@ export async function joinLive(nodeId, { name, onstatus, onconflict }) {
     } catch {}
     if (!saved || saved.text === view.state.doc.toString()) return
     if (saved.base === view.state.doc.toString()) {
-      const a = saved.base
-      const b = saved.text
-      let start = 0
-      while (start < a.length && start < b.length && a[start] === b[start]) start++
-      let end = 0
-      while (end < a.length - start && end < b.length - start && a[a.length - 1 - end] === b[b.length - 1 - end]) end++
-      view.dispatch({ changes: { from: start, to: a.length - end, insert: b.slice(start, b.length - end) } })
+      view.dispatch({ changes: difference(saved.base, saved.text) })
     } else {
       // The dialog holds the text now; taking it makes it unsent again.
       try {
@@ -188,32 +198,59 @@ export async function joinLive(nodeId, { name, onstatus, onconflict }) {
   }
 
   async function push() {
-    if (closed || pushing || !view) return
-    const updates = sendableUpdates(view.state)
+    if (closed || !view || rejoining) return
+    if (pushing) {
+      // Typed while a push was on its way: send it as soon as that is done.
+      pushAgain = true
+      return
+    }
+    // The server takes up to 100 at once; after a long time offline the rest
+    // follows once these are confirmed.
+    const updates = sendableUpdates(view.state).slice(0, 100)
     if (!updates.length) return
     pushing = true
+    pushAgain = false
+    const version = getSyncedVersion(view.state)
+    let res = null
     try {
-      await call(`/${id}/push`, {
+      res = await call(`/${id}/push`, {
         method: 'POST',
-        body: { epoch, clientID, version: getSyncedVersion(view.state), updates: updates.map((u) => u.changes.toJSON()) },
+        body: { epoch, clientID, version, updates: updates.map((u) => u.changes.toJSON()) },
       })
-      // Accepted or not, the next pull brings the server's order.
     } catch (err) {
       handleError(err)
     } finally {
       pushing = false
     }
     report({})
+    // Accepted: the pull brings it back as confirmed. Refused because others
+    // were faster: the pull brings their changes and pushes again. Either way
+    // new typing goes out right away when the pull already caught up.
+    if (pushAgain || (res && !res.ok && getSyncedVersion(view.state) !== version)) push()
+  }
+
+  // Starts over from the server's text, keeping what was typed here. Runs once
+  // at a time; the pull loop drops answers that belong to the old state.
+  function resync() {
+    rejoining ??= rejoin().finally(() => {
+      rejoining = null
+      if (!closed && view && sendableUpdates(view.state).length) push()
+    })
+    return rejoining
   }
 
   async function pullLoop() {
     let wait = 500
     while (!closed) {
       try {
+        if (rejoining) await rejoining
         const version = getSyncedVersion(view.state)
+        const asked = epoch
         const q = new URLSearchParams({ epoch, clientID, name, version, rev })
         const res = await call(`/${id}/pull?${q}`)
         if (closed) return
+        // A resync replaced the state meanwhile: this answer is for the old one.
+        if (rejoining || asked !== epoch || getSyncedVersion(view.state) !== version) continue
         if (!online) {
           online = true
           report({ online })
@@ -228,8 +265,9 @@ export async function joinLive(nodeId, { name, onstatus, onconflict }) {
         if (sendableUpdates(view.state).length) push()
       } catch (err) {
         if (closed) return
-        if (err instanceof LiveError && err.status === 410) {
-          await rejoin()
+        if (err instanceof LiveError && (err.status === 410 || err.status === 409 || err.status === 400)) {
+          // Session gone, or this device and the server disagree on the text.
+          await resync().catch(() => new Promise((r) => setTimeout(r, wait)))
           continue
         }
         if (!(err instanceof LiveError) || err.status >= 500) {
@@ -249,6 +287,11 @@ export async function joinLive(nodeId, { name, onstatus, onconflict }) {
 
   function handleError(err) {
     if (err instanceof LiveError && err.status === 410) return // the pull loop rejoins
+    if (err instanceof LiveError && err.status === 409) {
+      // The server could not apply the changes: start over from its text.
+      resync().catch(() => {})
+      return
+    }
     if (!(err instanceof LiveError) || err.status >= 500) report({ online: (online = false) })
     else report({ problem: err.message })
   }
@@ -262,14 +305,13 @@ export async function joinLive(nodeId, { name, onstatus, onconflict }) {
     epoch = info.epoch
     id = info.node.id
     rev = -1
-    const sel = view.state.selection
+    const head = view.state.selection.main.head
     const fresh = Text.of(info.doc.split('\n'))
     let state = makeState(info.doc, info.version)
     if (pending.length && fresh.eq(confirmed)) {
-      let changes = pending[0].changes
-      for (const u of pending.slice(1)) changes = changes.compose(u.changes)
-      state = state.update({ changes, selection: sel }).state
-    } else if (pending.length) {
+      // What was typed here, as one change on the server's text.
+      state = state.update({ changes: difference(info.doc, mine), selection: { anchor: Math.min(head, mine.length) } }).state
+    } else if (pending.length && info.doc !== mine) {
       onconflict?.(mine)
     }
     confirmed = fresh
@@ -285,7 +327,8 @@ export async function joinLive(nodeId, { name, onstatus, onconflict }) {
       if (closed || !view) return
       // The server knows the synced version; local changes are undone for it.
       let { anchor, head } = view.state.selection.main
-      for (const u of sendableUpdates(view.state).reverse()) {
+      // A copy: the list belongs to the editor state and must keep its order.
+      for (const u of [...sendableUpdates(view.state)].reverse()) {
         anchor = u.changes.invertedDesc.mapPos(anchor)
         head = u.changes.invertedDesc.mapPos(head)
       }
