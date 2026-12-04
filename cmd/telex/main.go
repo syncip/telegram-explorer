@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -59,15 +61,31 @@ func main() {
 		}
 		return
 	}
-	if err := run(); err != nil {
-		log.Fatal(err)
+	for {
+		err := run()
+		if errors.Is(err, errRestart) {
+			log.Print("Starte neu, um das Backup zu übernehmen")
+			continue
+		}
+		if err != nil {
+			log.Fatal(err)
+		}
+		return
 	}
 }
+
+// errRestart makes main start the server again, after a restore was unpacked.
+var errRestart = errors.New("restart")
 
 func run() error {
 	dataDir := env("DATA_DIR", "/data")
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return err
+	}
+	if restored, err := files.ApplyRestore(dataDir); err != nil {
+		return fmt.Errorf("Backup übernehmen: %w", err)
+	} else if restored {
+		log.Print("Komplett-Backup übernommen")
 	}
 	st, err := store.Open(filepath.Join(dataDir, "telex.db"))
 	if err != nil {
@@ -75,8 +93,11 @@ func run() error {
 	}
 	defer st.Close()
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	ctx, cancel := context.WithCancel(sigCtx)
+	defer cancel()
+	var restart atomic.Bool
 
 	var backend files.Backend
 	var tgClient *telegram.Client
@@ -130,6 +151,12 @@ func run() error {
 	}
 
 	server := &web.Server{Engine: engine, Auth: manager, UI: webui.FS(), OnUnlock: onUnlock, OnSFTPChange: sftpServer.Sync, WebDAV: davServer,
+		// A restore only happens before setup, so nothing has started yet that
+		// could outlive this run.
+		OnRestart: func() { restart.Store(true); cancel() },
+		// After a backup for a move the process ends; Docker brings it back
+		// locked.
+		OnMoved: cancel,
 		TrustProxy: os.Getenv("TRUST_PROXY") == "1", SetupCode: auth.Token(9),
 		Thumbs: &thumbs.Maker{Dir: filepath.Join(dataDir, "thumbs"), FFmpeg: thumbs.FindFFmpeg(), Vault: engine.Vault,
 			Open: func(ctx context.Context, n *store.Node) (thumbs.Source, error) { return engine.Open(ctx, n) }}}
@@ -160,6 +187,9 @@ func run() error {
 	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
+	if restart.Load() {
+		return errRestart
+	}
 	return nil
 }
 
@@ -169,16 +199,20 @@ func restore(args []string) error {
 	dataDir := fs.String("data", env("DATA_DIR", "/data"), "Datenverzeichnis")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
-		return errors.New("Aufruf: telex restore <backup.telexbk>")
+		return errors.New("Aufruf: telex restore <backup.telexbk|backup.telexfull>")
 	}
 	target := filepath.Join(*dataDir, "telex.db")
 	if _, err := os.Stat(target); err == nil {
 		return fmt.Errorf("%s existiert bereits; zuerst sichern und entfernen", target)
 	}
-	backup, err := os.ReadFile(fs.Arg(0))
+	f, err := os.Open(fs.Arg(0))
 	if err != nil {
 		return err
 	}
+	defer f.Close()
+	head := make([]byte, 8)
+	io.ReadFull(f, head)
+	f.Seek(0, io.SeekStart)
 	passphrase := os.Getenv("TELEX_PASSPHRASE")
 	if passphrase == "" {
 		fmt.Print("Passphrase: ")
@@ -187,6 +221,24 @@ func restore(args []string) error {
 			return err
 		}
 		passphrase = strings.TrimRight(line, "\r\n")
+	}
+	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
+		return err
+	}
+	if vault.IsStreamBackup(head) {
+		m, err := files.UnpackFullBackup(f, passphrase, *dataDir)
+		if err != nil {
+			return err
+		}
+		if _, err := files.ApplyRestore(*dataDir); err != nil {
+			return err
+		}
+		fmt.Printf("Komplett-Backup vom %s wiederhergestellt: %d Dateien\n", m.Created.Local().Format("02.01.2006 15:04"), m.Files)
+		return nil
+	}
+	backup, err := io.ReadAll(f)
+	if err != nil {
+		return err
 	}
 	db, err := vault.OpenBackup(backup, passphrase)
 	if err != nil {

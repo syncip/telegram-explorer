@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -734,6 +735,24 @@ func (s *Store) StagePaths() (map[string]bool, error) {
 		out[p] = true
 	}
 	return out, rows.Err()
+}
+
+// RebaseStage points stage paths at dir, for a database restored from a
+// machine whose data directory was somewhere else.
+func (s *Store) RebaseStage(dir string) error {
+	paths, err := s.StagePaths()
+	if err != nil {
+		return err
+	}
+	for p := range paths {
+		name := p[strings.LastIndexAny(p, `/\`)+1:]
+		if moved := filepath.Join(dir, name); moved != p {
+			if _, err := s.db.Exec(`UPDATE nodes SET stage_path = ? WHERE stage_path = ?`, moved, p); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // Retry schedules another upload attempt.

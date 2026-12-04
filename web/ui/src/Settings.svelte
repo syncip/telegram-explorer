@@ -26,6 +26,17 @@
   let bots = $state([])
   let botToken = $state('')
   let botBusy = $state(false)
+  let moveAway = $state(false)
+
+  // The browser saves the stream itself; with a move the server shuts down
+  // once the download is complete.
+  function fullBackup() {
+    if (moveAway && !confirm('Nach dem Download wird dieser Server angehalten und bleibt danach gesperrt, damit nicht zwei Server dasselbe Telegram-Konto benutzen. Weiter?')) return
+    location.href = '/api/backup/full' + (moveAway ? '?move=1' : '')
+    message = moveAway
+      ? 'Der Download läuft. Danach hält der Server an. Starte nun den neuen Server und spiele die Datei dort bei der Einrichtung ein.'
+      : 'Der Download läuft. Bewahre die Datei sicher auf.'
+  }
 
   const TABS = [
     { id: 'general', label: 'Allgemein' },
@@ -254,6 +265,14 @@
           <p>{info.backupAt ? `Letztes Backup: ${new Date(info.backupAt).toLocaleString('de-DE')}` : 'Noch kein Backup'}. Backups liegen verschlüsselt im Speicherkanal.</p>
           <button class="secondary" onclick={() => run(() => post('/backup'), 'Backup wurde gespeichert.')}>Jetzt sichern</button>
         </section>
+
+        <section>
+          <h3>Komplett-Backup für einen Umzug</h3>
+          <p>Eine Datei mit allem, was dieser Server weiß: Ordner und Dateinamen, Telegram-Anmeldung, Konten und angemeldete Geräte, Freigaben, Einstellungen, noch nicht hochgeladene Dateien, Vorschaubilder und Editor-Entwürfe. Sie ist mit deiner Passphrase verschlüsselt.</p>
+          <p>Auf einem neuen Server startest du den Container mit leerem Volume und wählst bei der Einrichtung „Aus Backup wiederherstellen“. Dort geht es genau an dieser Stelle weiter.</p>
+          <label class="check"><input type="checkbox" bind:checked={moveAway} /> Diesen Server danach stilllegen (für einen Umzug)</label>
+          <button class="secondary" onclick={fullBackup}>Komplett-Backup herunterladen</button>
+        </section>
       {:else if tab === 'security'}
         <section>
           <h3>Angemeldete Geräte</h3>
@@ -431,6 +450,11 @@
     display: grid;
     gap: 4px;
     margin-bottom: 10px;
+  }
+  label.check {
+    display: flex;
+    align-items: center;
+    gap: 8px;
   }
   .row {
     display: flex;

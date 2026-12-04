@@ -23,6 +23,7 @@ A self-hosted file manager with a Windows Explorer look that uses your own Teleg
 - [Encryption](#encryption)
 - [How files are stored](#how-files-are-stored)
 - [Operations](#operations)
+  - [Moving to another server](#moving-to-another-server)
 - [Limitations](#limitations)
 - [Development](#development)
 
@@ -42,6 +43,7 @@ A self-hosted file manager with a Windows Explorer look that uses your own Teleg
 - **Activity log:** uploads, downloads, shares, deletions, checks, logins, warnings and errors.
 - **Trash:** deleted files stay for 30 days. A final delete also removes them from Telegram right away.
 - **Automatic metadata backups:** an encrypted copy of the database is stored in your Telegram channel.
+- **Moving to another server:** one encrypted file holds everything the server knows. Restored on a new server, it carries on exactly where the old one stopped, see [Moving to another server](#moving-to-another-server).
 - **Account protection:** login rate limiting and optional two-factor authentication (TOTP).
 - **Small footprint:** one Go binary with an embedded web interface and SQLite. No external database is required.
 
@@ -309,9 +311,25 @@ Split unencrypted files appear in Telegram as `name.part001`, `name.part002` and
 - **Trash:** entries are deleted after 30 days, and then also from Telegram.
 - **Storage channel:** do not delete messages there by hand. A quick check on the folder shows whether something is missing.
 
+### Moving to another server
+
+A full backup holds the whole `/data` volume: the database with folders and file names, the Telegram login, accounts and signed-in devices, shares and settings, files that have not reached Telegram yet, previews and editor drafts. It is encrypted with your passphrase. The file contents themselves stay in Telegram and are not part of it.
+
+1. On the old server, open *Settings › Storage › Full backup for a move*, tick *Shut this server down afterwards* and download the `.telexfull` file. Once the download is complete, the server stops. When Docker starts it again, it stays locked, so two servers never use the same Telegram login at once. The unlock screen offers to take it back into use if needed.
+2. On the new server, start the container with the same `.env` and an empty volume.
+3. Open the web interface, choose *Restore from backup*, enter the setup code from the container log, pick the file and enter the passphrase of the old server. The file is uploaded in pieces of 16 MiB, so it also passes proxies such as Cloudflare that limit the size of a request.
+4. The server restarts with the backup. Sign in with your old user name and password and unlock with your passphrase. Browsers and the Android app that were signed in stay signed in, share links keep working, and pending uploads continue.
+5. Point DNS, your tunnel or your reverse proxy at the new server.
+
+Without the web interface, the same file can be restored on the command line into an empty volume:
+
+```bash
+docker compose run --rm -v "$PWD/backup.telexfull:/backup.telexfull:ro" telex restore /backup.telexfull
+```
+
 ### Restoring
 
-If `/data` is lost, download the latest backup from the channel, start with an empty volume and restore it. The passphrase is requested during the restore.
+If `/data` is lost and there is no full backup, download the latest backup from the channel, start with an empty volume and restore it. The passphrase is requested during the restore.
 
 ```bash
 docker compose run --rm -v "$PWD/backup.telexbk:/backup.telexbk:ro" telex restore /backup.telexbk

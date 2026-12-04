@@ -82,6 +82,9 @@ type Engine struct {
 	started  atomic.Bool
 	verifier verifier
 	ctx      context.Context
+	// stageMu keeps a full backup from seeing a file as pending whose stage
+	// file is already gone.
+	stageMu sync.Mutex
 
 	up, down           Throttle
 	upMeter, downMeter Meter
@@ -91,6 +94,11 @@ type Engine struct {
 func New(s *store.Store, b Backend, dataDir string) (*Engine, error) {
 	dir := filepath.Join(dataDir, "stage")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	// Stage paths are absolute; after a restore on another machine the data
+	// directory may sit elsewhere.
+	if err := s.RebaseStage(dir); err != nil {
 		return nil, err
 	}
 	return &Engine{Store: s, Backend: b, Dir: dir, BlockParts: DefaultBlockParts, ctx: context.Background(),
@@ -379,10 +387,12 @@ func (e *Engine) upload(ctx context.Context, n *store.Node) error {
 		finished += size
 		sent.Store(finished)
 	}
+	f.Close()
+	e.stageMu.Lock()
+	defer e.stageMu.Unlock()
 	if err := e.Store.MarkReady(n.ID); err != nil {
 		return err
 	}
-	f.Close()
 	os.Remove(n.StagePath)
 	return nil
 }
