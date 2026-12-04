@@ -58,6 +58,10 @@ type Server struct {
 	Bots HelperBots
 	// Thumbs makes previews of photos and videos; nil turns them off.
 	Thumbs *thumbs.Maker
+	// OnRestart restarts the server in place after a restore was unpacked.
+	OnRestart func()
+	// OnMoved shuts the server down after a backup for a move.
+	OnMoved func()
 
 	streams     streams
 	live        liveHub
@@ -260,6 +264,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/settings/totp/confirm", s.open(s.totpConfirm))
 	mux.HandleFunc("POST /api/settings/totp/disable", s.open(s.totpDisable))
 	mux.HandleFunc("POST /api/backup", s.open(s.backupNow))
+	mux.HandleFunc("GET /api/backup/full", s.open(s.fullBackup))
+	mux.HandleFunc("POST /api/restore/upload", s.wrap(s.restoreUpload))
+	mux.HandleFunc("POST /api/restore/apply", s.wrap(s.restoreApply))
 
 	mux.HandleFunc("GET /s/{token}", s.sharePage)
 	mux.HandleFunc("POST /s/{token}", s.shareUnlock)
@@ -291,6 +298,9 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	out := map[string]any{"needsSetup": user == nil, "loggedIn": false, "locked": s.Engine.Vault() == nil}
+	if moved := s.movedAt(); moved != "" {
+		out["movedAt"] = moved
+	}
 	if tok, _ := token(r); tok != "" && s.Auth.ValidSession(tok) {
 		out["loggedIn"] = true
 		out["username"] = user.Username
@@ -453,9 +463,16 @@ func (s *Server) revokeOtherSessions(w http.ResponseWriter, r *http.Request) err
 }
 
 func (s *Server) unlock(w http.ResponseWriter, r *http.Request) error {
-	var in struct{ Passphrase string }
+	var in struct {
+		Passphrase string
+		// Force takes a moved server back into use.
+		Force bool
+	}
 	if err := readJSON(r, &in); err != nil {
 		return err
+	}
+	if moved := s.movedAt(); moved != "" && !in.Force {
+		return httpError{http.StatusConflict, "Dieser Server wurde für einen Umzug stillgelegt. Läuft der neue Server schon, benutze nur noch diesen."}
 	}
 	key := "unlock:" + s.clientIP(r)
 	if d := s.Auth.Limiter.Blocked(key); d > 0 {
@@ -474,6 +491,10 @@ func (s *Server) unlock(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	s.Auth.Limiter.Success(key)
+	if in.Force {
+		s.Engine.Store.DeleteSetting(movedSetting)
+		s.Engine.Store.Log(store.LevelInfo, store.KindSystem, "Stillgelegter Server wieder in Betrieb genommen")
+	}
 	s.Engine.SetVault(v)
 	s.OnUnlock()
 	go s.liveRecover()
