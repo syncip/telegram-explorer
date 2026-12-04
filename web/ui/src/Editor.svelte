@@ -56,11 +56,18 @@
       if (live?.pending) e.preventDefault()
     }
     const gone = () => live?.leave()
+    // Mobile browsers keep a page in memory after pagehide; the session it left
+    // is over, so it opens anew. Unsent typing comes back from local storage.
+    const back = (e) => {
+      if (e.persisted) location.reload()
+    }
     addEventListener('beforeunload', leave)
     addEventListener('pagehide', gone)
+    addEventListener('pageshow', back)
     return () => {
       removeEventListener('beforeunload', leave)
       removeEventListener('pagehide', gone)
+      removeEventListener('pageshow', back)
       live?.leave()
       editor?.destroy()
     }

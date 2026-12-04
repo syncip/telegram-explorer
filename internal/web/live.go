@@ -247,7 +247,10 @@ func (s *Server) livePush(w http.ResponseWriter, r *http.Request) error {
 			text, err = cs.apply(text)
 		}
 		if err != nil {
-			return badRequest(err.Error())
+			// The client's text differs from the server's. It starts over from
+			// the server's text and carries its own typing across.
+			s.Engine.Store.Log(store.LevelWarn, store.KindSystem, "Live-Editor: Änderung an „%s“ passte nicht zum Text, das Gerät gleicht neu ab", d.node.Name)
+			return httpError{http.StatusConflict, "Der Text wird neu abgeglichen."}
 		}
 		parsed[i] = cs
 	}
