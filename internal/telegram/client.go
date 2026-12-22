@@ -128,6 +128,26 @@ func (c *Client) conns() int {
 	return transferConns
 }
 
+// sealer encrypts what the client stores.
+type sealer interface {
+	Seal(purpose string, plain []byte) ([]byte, error)
+	Open(purpose string, sealed []byte) ([]byte, error)
+}
+
+type locked struct{}
+
+func (locked) Seal(string, []byte) ([]byte, error) { return nil, files.ErrLocked }
+func (locked) Open(string, []byte) ([]byte, error) { return nil, files.ErrLocked }
+
+// key returns the vault. While the server locks, connections that are just
+// ending get an error instead.
+func (c *Client) key() sealer {
+	if v := c.Vault(); v != nil {
+		return v
+	}
+	return locked{}
+}
+
 // sessionStorage keeps the MTProto session sealed: it grants full account access.
 type sessionStorage struct{ c *Client }
 
@@ -139,11 +159,11 @@ func (s sessionStorage) LoadSession(context.Context) ([]byte, error) {
 	if sealed == nil {
 		return nil, session.ErrNotFound
 	}
-	return s.c.Vault().Open("tg-session", sealed)
+	return s.c.key().Open("tg-session", sealed)
 }
 
 func (s sessionStorage) StoreSession(_ context.Context, data []byte) error {
-	sealed, err := s.c.Vault().Seal("tg-session", data)
+	sealed, err := s.c.key().Seal("tg-session", data)
 	if err != nil {
 		return err
 	}
@@ -559,6 +579,30 @@ func (c *Client) Put(ctx context.Context, name, mimeType string, r io.Reader, si
 	}
 	c.account().remember(msg.ID, doc)
 	return msg.ID, nil
+}
+
+// Notify implements files.Notifier. A message to oneself arrives silently, but a
+// scheduled one in the saved messages is a reminder, which rings on the phone.
+func (c *Client) Notify(ctx context.Context, text string) error {
+	api, _, err := c.ready()
+	if err != nil {
+		return err
+	}
+	var random [8]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return err
+	}
+	req := &tg.MessagesSendMessageRequest{
+		Peer:      &tg.InputPeerSelf{},
+		Message:   text,
+		NoWebpage: true,
+		RandomID:  int64(binary.BigEndian.Uint64(random[:])),
+	}
+	// Telegram sends anything due within ten seconds right away, as a normal
+	// silent message.
+	req.SetScheduleDate(int(time.Now().Add(30 * time.Second).Unix()))
+	_, err = api.MessagesSendMessage(ctx, req)
+	return err
 }
 
 type progressFunc func(int64)

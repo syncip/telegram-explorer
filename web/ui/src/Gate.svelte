@@ -107,7 +107,7 @@
   const titles = {
     setup: ['Einrichtung', 'Lege dein Konto und die Passphrase für die Verschlüsselung an.'],
     login: ['Anmelden', 'Telegram Explorer'],
-    unlock: ['Tresor entsperren', 'Nach einem Neustart wird die Passphrase einmal benötigt.'],
+    unlock: ['Tresor entsperren', 'Nach einem Neustart oder nach dem Sperren wird die Passphrase benötigt.'],
     phone: ['Mit Telegram verbinden', 'Telefonnummer mit Ländervorwahl, zum Beispiel +49 170 1234567.'],
     code: ['Code eingeben', 'Telegram hat dir einen Code geschickt.'],
     password: ['Zweistufige Bestätigung', 'Dein Telegram-Passwort, nicht das dieser Anwendung.'],
@@ -141,7 +141,7 @@
     {:else if step === 'login'}
       <label>Benutzername<input bind:value={f.username} required autocomplete="username" /></label>
       <label>Kennwort<input type="password" bind:value={f.password} required autocomplete="current-password" /></label>
-      <label>2FA-Code <small>(falls aktiviert)</small><input bind:value={f.code} inputmode="numeric" autocomplete="one-time-code" /></label>
+      <label>2FA-Code <small>(falls aktiviert, oder ein Wiederherstellungscode)</small><input bind:value={f.code} inputmode="numeric" autocomplete="one-time-code" /></label>
     {:else if step === 'unlock'}
       {#if app.movedAt}
         <p class="warn">Dieser Server wurde am {new Date(app.movedAt).toLocaleString('de-DE')} für einen Umzug stillgelegt. Benutze ihn nur weiter, wenn der neue Server nicht läuft, sonst teilen sich zwei Server dasselbe Telegram-Konto.</p>

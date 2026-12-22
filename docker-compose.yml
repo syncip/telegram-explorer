@@ -20,6 +20,9 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    # Keeps a runaway process from taking the whole server down.
+    mem_limit: 2g
+    pids_limit: 512
 
 volumes:
   telex-data:

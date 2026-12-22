@@ -109,12 +109,28 @@ func newCert(hosts []string) (storedCert, error) {
 		BasicConstraintsValid: true,
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		// Clients trust it as a root. Without these limits its key could vouch
+		// for any website, with them only for this server.
+		MaxPathLenZero:              true,
+		PermittedDNSDomainsCritical: true,
 	}
 	for _, h := range hosts {
 		if ip := net.ParseIP(h); ip != nil {
 			tpl.IPAddresses = append(tpl.IPAddresses, ip)
+			if v4 := ip.To4(); v4 != nil {
+				ip = v4
+			}
+			tpl.PermittedIPRanges = append(tpl.PermittedIPRanges, &net.IPNet{IP: ip, Mask: net.CIDRMask(len(ip)*8, len(ip)*8)})
 		} else {
 			tpl.DNSNames = append(tpl.DNSNames, h)
+			tpl.PermittedDNSDomains = append(tpl.PermittedDNSDomains, strings.TrimPrefix(h, "*."))
+		}
+	}
+	// A kind of name without any entry would count as unlimited.
+	if len(tpl.PermittedIPRanges) == 0 {
+		tpl.ExcludedIPRanges = []*net.IPNet{
+			{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)},
+			{IP: net.IPv6zero, Mask: net.CIDRMask(0, 128)},
 		}
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, &key.PublicKey, key)

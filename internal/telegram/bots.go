@@ -104,11 +104,11 @@ func (s botSession) LoadSession(context.Context) ([]byte, error) {
 	if sealed == nil {
 		return nil, session.ErrNotFound
 	}
-	return s.c.Vault().Open("tg-bot-session", sealed)
+	return s.c.key().Open("tg-bot-session", sealed)
 }
 
 func (s botSession) StoreSession(_ context.Context, data []byte) error {
-	sealed, err := s.c.Vault().Seal("tg-bot-session", data)
+	sealed, err := s.c.key().Seal("tg-bot-session", data)
 	if err != nil {
 		return err
 	}
@@ -175,7 +175,7 @@ func (c *Client) webTokens() ([]string, error) {
 	if err != nil || sealed == nil {
 		return nil, err
 	}
-	raw, err := c.Vault().Open("tg-bots", sealed)
+	raw, err := c.key().Open("tg-bots", sealed)
 	if err != nil {
 		return nil, err
 	}
@@ -193,7 +193,7 @@ func (c *Client) persist() error {
 		}
 	}
 	raw, _ := json.Marshal(tokens)
-	sealed, err := c.Vault().Seal("tg-bots", raw)
+	sealed, err := c.key().Seal("tg-bots", raw)
 	if err != nil {
 		return err
 	}

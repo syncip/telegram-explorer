@@ -16,6 +16,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pkg/sftp"
@@ -43,6 +44,9 @@ type Server struct {
 // after every restart. It is sealed because it identifies the server.
 func (s *Server) hostKey() (ssh.Signer, error) {
 	v := s.Engine.Vault()
+	if v == nil {
+		return nil, files.ErrLocked
+	}
 	sealed, err := s.Engine.Store.Setting("sftp_host_key")
 	if err != nil {
 		return nil, err
@@ -81,10 +85,12 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 	cfg := &ssh.ServerConfig{
 		PasswordCallback: func(meta ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
-			key := "sftp:" + hostOf(meta.RemoteAddr())
-			if s.Auth.Limiter.Blocked(key) > 0 {
+			key := "sftp:" + auth.IPKey(hostOf(meta.RemoteAddr()))
+			leave, wait := s.Auth.Limiter.Enter(key)
+			if wait > 0 {
 				return nil, errors.New("zu viele Fehlversuche")
 			}
+			defer leave()
 			if !s.Auth.CheckSFTP(meta.User(), string(pass)) {
 				s.Auth.Limiter.Fail(key)
 				s.Engine.Store.Log(store.LevelWarn, store.KindLogin, "Fehlgeschlagene SFTP-Anmeldung von %s", hostOf(meta.RemoteAddr()))
@@ -93,6 +99,14 @@ func (s *Server) Run(ctx context.Context) error {
 			s.Auth.Limiter.Success(key)
 			s.Engine.Store.Log(store.LevelInfo, store.KindLogin, "SFTP-Anmeldung von %s", hostOf(meta.RemoteAddr()))
 			return &ssh.Permissions{}, nil
+		},
+		// Clients offer keys before they prove to own them, so a login is only
+		// logged once the handshake is through.
+		PublicKeyCallback: func(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			if !s.Auth.CheckSFTPKey(meta.User(), key) {
+				return nil, auth.ErrInvalid
+			}
+			return &ssh.Permissions{Extensions: map[string]string{"key": ssh.FingerprintSHA256(key)}}, nil
 		},
 	}
 	cfg.AddHostKey(signer)
@@ -133,6 +147,15 @@ func (s *Server) Sync() error {
 	log.Printf("SFTP lauscht auf %s", s.Addr)
 	go s.accept(l)
 	return nil
+}
+
+// Kick ends the running sessions, for example after the password changed.
+func (s *Server) Kick() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for conn := range s.conns {
+		conn.Close()
+	}
 }
 
 func (s *Server) stop() {
@@ -196,6 +219,9 @@ func (s *Server) serve(ctx context.Context, conn net.Conn, cfg *ssh.ServerConfig
 	}
 	defer sc.Close()
 	conn.SetDeadline(time.Time{})
+	if sc.Permissions != nil && sc.Permissions.Extensions["key"] != "" {
+		s.Engine.Store.Log(store.LevelInfo, store.KindLogin, "SFTP-Anmeldung mit Schlüssel von %s", hostOf(conn.RemoteAddr()))
+	}
 	go ssh.DiscardRequests(reqs)
 	for ch := range chans {
 		if ch.ChannelType() != "session" {
@@ -309,11 +335,31 @@ type writer struct {
 	encrypted bool
 	once      sync.Once
 	err       error
+	failed    atomic.Pointer[error]
 }
+
+func (w *writer) WriteAt(p []byte, off int64) (int, error) {
+	n, err := w.File.WriteAt(p, off)
+	if err != nil {
+		w.TransferError(err)
+	}
+	return n, err
+}
+
+// TransferError is called when the connection ends before the client closed the
+// file. Such a file is incomplete and must not replace anything.
+func (w *writer) TransferError(err error) { w.failed.Store(&err) }
 
 // Close commits the file exactly once.
 func (w *writer) Close() error {
 	w.once.Do(func() {
+		if failed := w.failed.Load(); failed != nil {
+			w.File.Close()
+			os.Remove(w.File.Name())
+			w.err = *failed
+			w.h.e.Store.Log(store.LevelWarn, store.KindUpload, "SFTP-Upload „%s“ abgebrochen und verworfen: %v", w.name, *failed)
+			return
+		}
 		if w.err = w.File.Close(); w.err != nil {
 			os.Remove(w.File.Name())
 			return

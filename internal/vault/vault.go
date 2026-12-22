@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/chacha20poly1305"
@@ -103,7 +104,12 @@ func Unlock(header []byte, passphrase string) (*Vault, error) {
 	return fromKey(master)
 }
 
+// deriving lets one key derivation run at a time, because each takes 128 MiB.
+var deriving sync.Mutex
+
 func (h Header) kek(passphrase string) []byte {
+	deriving.Lock()
+	defer deriving.Unlock()
 	return argon2.IDKey([]byte(passphrase), h.Salt, h.Time, h.MemKiB, h.Threads, chacha20poly1305.KeySize)
 }
 

@@ -447,6 +447,14 @@
     onlogout()
   }
 
+  async function lockVault() {
+    if (!confirm('Tresor sperren? Freigaben, SFTP, WebDAV und laufende Übertragungen halten an, bis die Passphrase wieder eingegeben wird.')) return
+    await guard(async () => {
+      await post('/lock')
+      onlogout()
+    })
+  }
+
   function showMenu(e, node) {
     e.preventDefault()
     e.stopPropagation()
@@ -851,6 +859,7 @@
           <button onclick={() => send({ type: 'lock' })}><Icon name="lock" /><span>App sperren</span></button>
           <button onclick={() => send({ type: 'appSettings' })}><Icon name="settings" /><span>App-Einstellungen</span></button>
         {/if}
+        <button onclick={lockVault}><Icon name="lock" /><span>Tresor sperren</span></button>
         <button onclick={logout}><Icon name="logout" /><span>Abmelden</span></button>
       </div>
     </aside>

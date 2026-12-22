@@ -10,6 +10,29 @@
 
   const stateLabels = { ready: 'Bei Telegram gespeichert', pending: 'Wird übertragen', failed: 'Fehlgeschlagen' }
 
+  // Older versions stay in the trash until it is emptied.
+  let versions = $state([])
+  $effect(() => {
+    if (node.isDir || node.trashedAt) return
+    api(`/nodes/${node.id}/versions`)
+      .then((list) => (versions = list))
+      .catch(() => {})
+  })
+
+  async function restoreVersion(v) {
+    if (!confirm(`Version vom ${formatDate(v.mtime)} wiederherstellen? Die jetzige bleibt als ältere Version im Papierkorb.`)) return
+    busy = true
+    try {
+      await post(`/nodes/${node.id}/versions/${v.id}`)
+      onchange()
+      onclose()
+    } catch (err) {
+      result = err.message
+    } finally {
+      busy = false
+    }
+  }
+
   async function savePolicy() {
     await api(`/nodes/${node.id}`, { method: 'PATCH', body: { policy: Number(policy) } })
     onchange()
@@ -59,7 +82,20 @@
       <button class="secondary" disabled={busy} title="Prüft ohne Download, ob die Datei noch bei Telegram liegt" onclick={() => verify(false)}>Datei prüfen</button>
       <button class="secondary" disabled={busy} title="Lädt die Datei herunter und vergleicht die Prüfsummen" onclick={() => verify(true)}>Inhalt prüfen</button>
     </div>
-    {#if result}<p>{result}</p>{/if}
+    {#if result}<p role="status">{result}</p>{/if}
+    {#if versions.length}
+      <h3>Ältere Versionen</h3>
+      <ul>
+        {#each versions as v (v.id)}
+          <li>
+            <span>{formatDate(v.mtime)}, {formatSize(v.size)}</span>
+            <a href={`/api/nodes/${v.id}/content`} download={v.name}>Laden</a>
+            <button class="secondary" disabled={busy} onclick={() => restoreVersion(v)}>Wiederherstellen</button>
+          </li>
+        {/each}
+      </ul>
+      <p>Ältere Versionen werden 30 Tage nach dem Ersetzen gelöscht, oder wenn du den Papierkorb leerst.</p>
+    {/if}
   {/if}
 </Dialog>
 
@@ -81,6 +117,28 @@
   dd {
     margin: 0;
     overflow-wrap: anywhere;
+  }
+  h3 {
+    margin: 18px 0 6px;
+    font-size: 14px;
+    font-weight: 600;
+  }
+  ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    max-height: 220px;
+    overflow: auto;
+  }
+  li {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 4px 0;
+  }
+  li span {
+    flex: 1;
+    min-width: 0;
   }
   .hash {
     font: 12px Consolas, monospace;

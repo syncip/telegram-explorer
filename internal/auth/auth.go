@@ -15,11 +15,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
+	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/crypto/argon2"
+	"golang.org/x/crypto/ssh"
 
 	"telegram-explorer/internal/store"
 )
@@ -30,8 +34,8 @@ const (
 	// AppSessionTTL is how long an unused app login lasts; every use renews it.
 	AppSessionTTL = 180 * 24 * time.Hour
 	touchEvery    = time.Minute
-	freeTries  = 5
-	maxLock    = 15 * time.Minute
+	freeTries     = 5
+	maxLock       = 15 * time.Minute
 )
 
 // ErrInvalid is the only answer to wrong credentials.
@@ -42,8 +46,12 @@ type User struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
 	SFTP     string `json:"sftp,omitempty"`
+	// SFTPKeys holds public keys in the authorized_keys format.
+	SFTPKeys string `json:"sftpKeys,omitempty"`
 	WebDAV   string `json:"webdav,omitempty"`
 	TOTP     string `json:"totp,omitempty"`
+	// Recovery holds hashes of one-time codes that replace a TOTP code.
+	Recovery []string `json:"recovery,omitempty"`
 }
 
 // Manager implements authentication.
@@ -55,6 +63,7 @@ type Manager struct {
 	mu       sync.Mutex
 	touched  map[string]time.Time // session id -> last recorded use
 	pending  string               // TOTP secret during enrollment
+	recovery sync.Mutex           // makes using up a recovery code atomic
 	lastStep int64                // last accepted TOTP step, against replay
 }
 
@@ -71,13 +80,23 @@ func New(s *store.Store) *Manager {
 	return &Manager{Store: s, Limiter: NewLimiter(), touched: map[string]time.Time{}}
 }
 
+// hashing bounds how many password hashes run at once. Each takes 64 MiB, so
+// without a bound a burst of logins could use up the memory of the server.
+var hashing = make(chan struct{}, 2)
+
+func argon(password string, salt []byte) []byte {
+	hashing <- struct{}{}
+	defer func() { <-hashing }()
+	return argon2.IDKey([]byte(password), salt, 2, 64*1024, 2, 32)
+}
+
 // HashPassword derives an encoded Argon2id hash.
 func HashPassword(password string) (string, error) {
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
 	}
-	hash := argon2.IDKey([]byte(password), salt, 2, 64*1024, 2, 32)
+	hash := argon(password, salt)
 	return hex.EncodeToString(salt) + "$" + hex.EncodeToString(hash), nil
 }
 
@@ -92,7 +111,7 @@ func CheckHash(encoded, password string) bool {
 	if err1 != nil || err2 != nil {
 		return false
 	}
-	got := argon2.IDKey([]byte(password), salt, 2, 64*1024, 2, 32)
+	got := argon(password, salt)
 	return subtle.ConstantTimeCompare(got, want) == 1
 }
 
@@ -138,7 +157,14 @@ func (m *Manager) Login(username, password, code string, d Device) (string, erro
 		return "", ErrInvalid
 	}
 	if u.TOTP != "" && !m.checkTOTP(u.TOTP, code, time.Now()) {
-		return "", ErrInvalid
+		used, err := m.useRecovery(code)
+		if err != nil {
+			return "", err
+		}
+		if !used {
+			return "", ErrInvalid
+		}
+		m.Store.Log(store.LevelWarn, store.KindLogin, "Anmeldung mit einem Wiederherstellungscode")
 	}
 	return m.NewSession(d)
 }
@@ -232,10 +258,45 @@ func (m *Manager) Revoke(id string) error {
 	return m.Store.DeleteSession(id)
 }
 
-// SFTPEnabled reports whether an SFTP password is set.
+// SFTPEnabled reports whether an SFTP password or key is set.
 func (m *Manager) SFTPEnabled() bool {
 	u, err := m.User()
-	return err == nil && u != nil && u.SFTP != ""
+	return err == nil && u != nil && (u.SFTP != "" || u.SFTPKeys != "")
+}
+
+// ParseKeys reads public keys in the authorized_keys format, one per line.
+func ParseKeys(text string) ([]ssh.PublicKey, error) {
+	var keys []ssh.PublicKey
+	for i, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
+		if err != nil {
+			return nil, fmt.Errorf("Zeile %d ist kein öffentlicher SSH-Schlüssel", i+1)
+		}
+		keys = append(keys, key)
+	}
+	return keys, nil
+}
+
+// CheckSFTPKey reports whether a public key may log in over SFTP.
+func (m *Manager) CheckSFTPKey(username string, key ssh.PublicKey) bool {
+	u, err := m.User()
+	if err != nil || u == nil || u.SFTPKeys == "" || username != u.Username {
+		return false
+	}
+	keys, err := ParseKeys(u.SFTPKeys)
+	if err != nil {
+		return false
+	}
+	for _, k := range keys {
+		if subtle.ConstantTimeCompare(k.Marshal(), key.Marshal()) == 1 {
+			return true
+		}
+	}
+	return false
 }
 
 // CheckSFTP validates SFTP credentials. SFTP has no second factor, so it uses
@@ -282,23 +343,85 @@ func (m *Manager) BeginTOTP() (secret, uri string, err error) {
 	return secret, fmt.Sprintf("otpauth://totp/TelegramExplorer:%s?secret=%s&issuer=TelegramExplorer", u.Username, secret), nil
 }
 
-// ConfirmTOTP activates the pending secret once a code from the app matches.
-func (m *Manager) ConfirmTOTP(code string) error {
+// ConfirmTOTP activates the pending secret once a code from the app matches. It
+// returns the recovery codes, which are shown this one time only.
+func (m *Manager) ConfirmTOTP(code string) ([]string, error) {
 	m.mu.Lock()
 	secret := m.pending
 	m.mu.Unlock()
 	if secret == "" || !m.checkTOTP(secret, code, time.Now()) {
-		return errors.New("Code ist falsch")
+		return nil, errors.New("Code ist falsch")
 	}
 	u, err := m.User()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	u.TOTP = secret
+	var codes []string
+	codes, u.Recovery = newRecovery()
 	m.mu.Lock()
 	m.pending = ""
 	m.mu.Unlock()
-	return m.Save(u)
+	return codes, m.Save(u)
+}
+
+const recoveryCodes = 10
+
+// newRecovery makes one-time codes. They are digits only, so they fit into the
+// numeric code field of the app.
+func newRecovery() (codes, hashes []string) {
+	limit := big.NewInt(1_000_000_000_000)
+	for range recoveryCodes {
+		n, err := rand.Int(rand.Reader, limit)
+		if err != nil {
+			panic(err)
+		}
+		s := fmt.Sprintf("%012d", n)
+		codes = append(codes, s[:4]+"-"+s[4:8]+"-"+s[8:])
+		hashes = append(hashes, hashToken("recovery:"+s))
+	}
+	return codes, hashes
+}
+
+// useRecovery uses up a recovery code.
+func (m *Manager) useRecovery(code string) (bool, error) {
+	code = strings.NewReplacer("-", "", " ", "").Replace(code)
+	if len(code) != 12 {
+		return false, nil
+	}
+	m.recovery.Lock()
+	defer m.recovery.Unlock()
+	u, err := m.User()
+	if err != nil || u == nil {
+		return false, err
+	}
+	i := slices.Index(u.Recovery, hashToken("recovery:"+code))
+	if i < 0 {
+		return false, nil
+	}
+	u.Recovery = slices.Delete(u.Recovery, i, i+1)
+	return true, m.Save(u)
+}
+
+// ResetLogin sets a new web password, turns the second factor off and ends all
+// sessions. It is the way back in for whoever controls the server itself.
+func (m *Manager) ResetLogin(password string) (username string, err error) {
+	u, err := m.User()
+	if err != nil {
+		return "", err
+	}
+	if u == nil {
+		return "", errors.New("noch nicht eingerichtet")
+	}
+	if u.Password, err = HashPassword(password); err != nil {
+		return "", err
+	}
+	u.TOTP, u.Recovery = "", nil
+	if err := m.Save(u); err != nil {
+		return "", err
+	}
+	m.Store.Log(store.LevelWarn, store.KindLogin, "Zugang auf der Kommandozeile zurückgesetzt, alle Geräte abgemeldet")
+	return u.Username, m.LogoutAll("")
 }
 
 func totpCode(secret string, step int64) (string, error) {
@@ -334,10 +457,76 @@ func (m *Manager) checkTOTP(secret, code string, now time.Time) bool {
 	return false
 }
 
+const (
+	maxWaiting    = 8  // attempts of one key that may queue
+	maxWaitingAll = 64 // attempts of all keys together
+)
+
 // Limiter locks out a key with exponentially growing delays.
 type Limiter struct {
-	mu   sync.Mutex
-	keys map[string]*entry
+	mu      sync.Mutex
+	keys    map[string]*entry
+	turns   map[string]*turn
+	waiting int
+}
+
+// turn lets the attempts of one key through one at a time.
+type turn struct {
+	slot  chan struct{}
+	users int
+}
+
+// IPKey groups addresses for the limiter: whoever has one IPv6 address usually
+// has a whole /64 of them.
+func IPKey(host string) string {
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return host
+	}
+	ip = ip.Unmap().WithZone("")
+	if ip.Is4() {
+		return ip.String()
+	}
+	p, _ := ip.Prefix(64)
+	return p.String()
+}
+
+// Enter starts an attempt. Attempts of the same key run one after the other, so
+// a burst cannot slip through before the first failure is counted. A positive
+// wait means the attempt is refused; otherwise leave has to be called once the
+// result has been reported with Fail or Success.
+func (l *Limiter) Enter(key string) (leave func(), wait time.Duration) {
+	l.mu.Lock()
+	t := l.turns[key]
+	if t == nil {
+		t = &turn{slot: make(chan struct{}, 1)}
+		l.turns[key] = t
+	}
+	if t.users >= maxWaiting || l.waiting >= maxWaitingAll {
+		if t.users == 0 {
+			delete(l.turns, key)
+		}
+		l.mu.Unlock()
+		return nil, time.Second
+	}
+	t.users++
+	l.waiting++
+	l.mu.Unlock()
+	t.slot <- struct{}{}
+	leave = func() {
+		<-t.slot
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.waiting--
+		if t.users--; t.users == 0 {
+			delete(l.turns, key)
+		}
+	}
+	if wait = l.Blocked(key); wait > 0 {
+		leave()
+		return nil, wait
+	}
+	return leave, 0
 }
 
 type entry struct {
@@ -347,7 +536,7 @@ type entry struct {
 }
 
 // NewLimiter creates a limiter.
-func NewLimiter() *Limiter { return &Limiter{keys: map[string]*entry{}} }
+func NewLimiter() *Limiter { return &Limiter{keys: map[string]*entry{}, turns: map[string]*turn{}} }
 
 // Blocked returns how long a key must still wait.
 func (l *Limiter) Blocked(key string) time.Duration {
@@ -359,8 +548,9 @@ func (l *Limiter) Blocked(key string) time.Duration {
 	return 0
 }
 
-// Fail counts a failed attempt.
-func (l *Limiter) Fail(key string) {
+// Fail counts a failed attempt. It reports true when this one locks the key for
+// the first time.
+func (l *Limiter) Fail(key string) (locked bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
@@ -379,6 +569,7 @@ func (l *Limiter) Fail(key string) {
 	if e.fails > freeTries {
 		e.until = now.Add(min(time.Second<<min(e.fails-freeTries, 10), maxLock))
 	}
+	return e.fails == freeTries+1
 }
 
 // Success clears a key.

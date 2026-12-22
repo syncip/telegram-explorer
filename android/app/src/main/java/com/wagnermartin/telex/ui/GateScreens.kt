@@ -210,7 +210,7 @@ fun LoginScreen(vm: AppViewModel, onChangeServer: () -> Unit) {
         OutlinedTextField(user, { user = it }, Modifier.fillMaxWidth(), label = { Text("Benutzername") }, singleLine = true,
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next))
         SecretField(password, { password = it }, "Kennwort", ImeAction.Next)
-        OutlinedTextField(code, { code = it.filter(Char::isDigit).take(6) }, Modifier.fillMaxWidth(), label = { Text("2FA-Code (falls aktiviert)") },
+        OutlinedTextField(code, { code = it.filter(Char::isDigit).take(12) }, Modifier.fillMaxWidth(), label = { Text("2FA-Code (falls aktiviert)") },
             singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, imeAction = ImeAction.Done),
             keyboardActions = KeyboardActions(onDone = { submit() }))
         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }

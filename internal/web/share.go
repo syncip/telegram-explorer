@@ -127,11 +127,13 @@ func (s *Server) shareUnlock(w http.ResponseWriter, r *http.Request) {
 		s.renderShare(w, http.StatusNotFound, shareView{Gone: true})
 		return
 	}
-	key := "share:" + sh.Token + ":" + s.clientIP(r)
-	if s.Auth.Limiter.Blocked(key) > 0 {
+	key := "share:" + sh.Token + ":" + auth.IPKey(s.clientIP(r))
+	leave, wait := s.Auth.Limiter.Enter(key)
+	if wait > 0 {
 		s.renderShareState(w, r, sh, "Zu viele Fehlversuche, bitte später erneut versuchen.")
 		return
 	}
+	defer leave()
 	r.Body = http.MaxBytesReader(w, r.Body, 4096)
 	if sh.PasswordHash == "" || !auth.CheckHash(sh.PasswordHash, r.FormValue("password")) {
 		s.Auth.Limiter.Fail(key)
@@ -140,6 +142,12 @@ func (s *Server) shareUnlock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.Auth.Limiter.Success(key)
+	s.grants.Range(func(k, exp any) bool {
+		if time.Now().After(exp.(time.Time)) {
+			s.grants.Delete(k)
+		}
+		return true
+	})
 	grant := auth.Token(24)
 	s.grants.Store(sh.Token+":"+grant, time.Now().Add(grantTTL))
 	http.SetCookie(w, &http.Cookie{Name: grantCookie(sh.Token), Value: grant, Path: "/s/" + sh.Token, HttpOnly: true,
