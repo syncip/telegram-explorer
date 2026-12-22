@@ -61,6 +61,7 @@ func newEnv(t *testing.T) *env {
 		OnUnlock: func() { engine.Start(ctx) }}
 	srv := httptest.NewServer(s.Handler())
 	t.Cleanup(srv.Close)
+	t.Cleanup(s.CloseStreams)
 	jar, _ := cookiejar.New(nil)
 	return &env{t: t, srv: srv, client: &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, engine: engine, auth: manager, server: s}
 }

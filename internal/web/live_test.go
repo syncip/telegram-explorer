@@ -212,7 +212,8 @@ func TestLiveSession(t *testing.T) {
 }
 
 func TestLiveIdleSaveAndDraft(t *testing.T) {
-	defer func(a, b, c time.Duration) { liveSaveIdle, liveDraftDelay, liveTick = a, b, c }(liveSaveIdle, liveDraftDelay, liveTick)
+	a, b, c := liveSaveIdle, liveDraftDelay, liveTick
+	t.Cleanup(func() { liveSaveIdle, liveDraftDelay, liveTick = a, b, c }) // after the loop of newEnv ended
 	liveSaveIdle, liveDraftDelay, liveTick = 300*time.Millisecond, 10*time.Millisecond, 20*time.Millisecond
 
 	e := newEnv(t)

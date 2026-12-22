@@ -34,7 +34,15 @@ jobs:
           sudo apt-get install -qy --no-install-recommends ffmpeg
       - run: go vet ./...
       - run: go test -race ./...
-      - name: Look for known vulnerabilities
-        run: |
-          go run golang.org/x/vuln/cmd/govulncheck@latest ./...
-          npm --prefix web/ui audit --audit-level=high
+
+  vulnerabilities:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+      - run: npm --prefix web/ui audit --package-lock-only --audit-level=high

@@ -72,10 +72,11 @@ type liveDoc struct {
 }
 
 type liveHub struct {
-	mu   sync.Mutex
-	docs map[int64]*liveDoc // by every version id the session went through
-	once sync.Once
-	stop chan struct{}
+	mu    sync.Mutex
+	docs  map[int64]*liveDoc // by every version id the session went through
+	once  sync.Once
+	stop  chan struct{}
+	ended chan struct{} // closed once the loop has returned
 }
 
 func (d *liveDoc) version() int { return len(d.updates) }
@@ -89,6 +90,7 @@ func (s *Server) liveInit() {
 	s.live.once.Do(func() {
 		s.live.docs = map[int64]*liveDoc{}
 		s.live.stop = make(chan struct{})
+		s.live.ended = make(chan struct{})
 		go s.liveLoop()
 	})
 }
@@ -391,6 +393,7 @@ func (s *Server) liveLeave(w http.ResponseWriter, r *http.Request) error {
 
 // liveLoop writes drafts, stores files and ends sessions nobody uses.
 func (s *Server) liveLoop() {
+	defer close(s.live.ended)
 	t := time.NewTicker(liveTick)
 	defer t.Stop()
 	for {
