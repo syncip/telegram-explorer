@@ -43,7 +43,7 @@ const (
 
 	trashRetention  = 30 * 24 * time.Hour
 	uploadRetention = 7 * 24 * time.Hour
-	backupsKept     = 5
+	backupEvery     = 6 * time.Hour
 )
 
 // ErrLocked is returned while the vault is locked.
@@ -85,6 +85,14 @@ type Engine struct {
 	// stageMu keeps a full backup from seeing a file as pending whose stage
 	// file is already gone.
 	stageMu sync.Mutex
+	// OnPurge is told which files were deleted for good.
+	OnPurge func(ids []int64)
+	// OnIdleLock locks the server after the time set with SetAutoLock.
+	OnIdleLock func()
+	lastUse    atomic.Int64 // unix seconds
+	readers    atomic.Int64 // open files
+	sweeping   atomic.Bool
+	notes      notes
 
 	up, down           Throttle
 	upMeter, downMeter Meter
@@ -126,6 +134,10 @@ func ValidName(name string) error {
 
 // NewStageFile creates an empty file for incoming data.
 func (e *Engine) NewStageFile() (*os.File, error) {
+	if err := e.CheckSpace(0); err != nil {
+		return nil, err
+	}
+	e.Touch()
 	return os.CreateTemp(e.Dir, "in-*.tmp")
 }
 
@@ -214,6 +226,9 @@ func (e *Engine) Start(ctx context.Context) {
 	go e.meterLoop(ctx)
 	go e.uploadLoop(ctx)
 	go e.janitorLoop(ctx)
+	e.Touch()
+	go e.idleLoop(ctx)
+	go e.notifyLoop(ctx)
 }
 
 // cleanStage removes leftovers from a crash that nothing refers to anymore.
@@ -270,6 +285,7 @@ func (e *Engine) runUpload(ctx context.Context, n *store.Node) {
 	case errors.Is(err, os.ErrNotExist):
 		e.Store.Fail(n.ID, "Zwischenspeicher-Datei fehlt, bitte erneut hochladen")
 		e.Store.Log(store.LevelError, store.KindUpload, "„%s“: Zwischenspeicher-Datei fehlt", n.Name)
+		e.Notify("Upload fehlgeschlagen: „%s“ muss erneut hochgeladen werden.", n.Name)
 	default:
 		delay := time.Duration(1<<min(n.Attempts, 9)) * 15 * time.Second
 		if delay > time.Hour {
@@ -277,6 +293,10 @@ func (e *Engine) runUpload(ctx context.Context, n *store.Node) {
 		}
 		e.Store.Log(store.LevelWarn, store.KindUpload, "„%s“: %v, neuer Versuch in %s", n.Name, err, delay)
 		e.Store.Retry(n.ID, time.Now().Add(delay).Unix(), err.Error())
+		// Short trouble solves itself; after about an hour somebody should know.
+		if n.Attempts == notifyAttempts {
+			e.Notify("Upload von „%s“ zu Telegram klappt seit längerem nicht: %v", n.Name, err)
+		}
 	}
 }
 
@@ -496,9 +516,12 @@ func (e *Engine) Purge(id int64) error {
 	if err != nil {
 		return err
 	}
-	stages, err := e.Store.Purge(id)
+	ids, stages, err := e.Store.Purge(id)
 	if err != nil {
 		return err
+	}
+	if e.OnPurge != nil {
+		e.OnPurge(ids)
 	}
 	for _, p := range stages {
 		os.Remove(p)
@@ -514,20 +537,30 @@ func (e *Engine) Purge(id int64) error {
 func (e *Engine) janitorLoop(ctx context.Context) {
 	ticker := time.NewTicker(10 * time.Minute)
 	defer ticker.Stop()
-	lastBackup := time.Time{}
+	// Counting on from the last backup keeps restarts from pushing older
+	// backups out of rotation.
+	var lastBackup, lastFailure time.Time
+	if raw, _ := e.Store.Setting("backup_at"); raw != nil {
+		lastBackup, _ = time.Parse(time.RFC3339, string(raw))
+	}
 	var backedUp int64 = -1
 	for {
 		e.janitor(ctx)
 		// Identical backups would only push older, useful ones out of rotation.
-		changes, err := e.Store.Changes()
-		if err == nil && changes != backedUp && time.Since(lastBackup) > 6*time.Hour && e.Backend.Ready() && e.Vault() != nil {
+		changes, err := e.Store.FileChanges()
+		if err == nil && changes != backedUp && time.Since(lastBackup) > backupEvery && e.Backend.Ready() && e.Vault() != nil {
 			if err := e.Backup(ctx); err != nil {
 				e.Store.Log(store.LevelError, store.KindSystem, "Backup fehlgeschlagen: %v", err)
+				if ctx.Err() == nil && time.Since(lastFailure) > 24*time.Hour {
+					lastFailure = time.Now()
+					e.Notify("Das Backup der Metadaten ist fehlgeschlagen: %v", err)
+				}
 			} else {
 				lastBackup = time.Now()
-				backedUp, _ = e.Store.Changes()
+				backedUp = changes
 			}
 		}
+		e.autoVerify(ctx)
 		select {
 		case <-ctx.Done():
 			return
@@ -599,16 +632,15 @@ func (e *Engine) Backup(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	var kept []int
+	var known []backupRef
 	if raw, _ := e.Store.Setting("backups"); raw != nil {
-		json.Unmarshal(raw, &kept)
+		known = parseBackups(raw)
 	}
-	kept = append(kept, msgID)
-	for len(kept) > backupsKept {
-		if err := e.Backend.Delete(ctx, kept[:1]); err != nil {
-			e.Store.AddOrphan(kept[0])
+	kept, dropped := rotate(append(known, backupRef{ID: msgID, At: time.Now().Unix()}), time.Now())
+	for _, b := range dropped {
+		if err := e.Backend.Delete(ctx, []int{b.ID}); err != nil {
+			e.Store.AddOrphan(b.ID)
 		}
-		kept = kept[1:]
 	}
 	raw, _ := json.Marshal(kept)
 	if err := e.Store.SetSetting("backups", raw); err != nil {

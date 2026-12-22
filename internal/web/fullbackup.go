@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	"telegram-explorer/internal/auth"
 	"telegram-explorer/internal/files"
 	"telegram-explorer/internal/store"
 	"telegram-explorer/internal/vault"
@@ -19,7 +20,9 @@ import (
 // locked from then on, so two servers never share one Telegram session.
 const movedSetting = "moved_at"
 
-func (s *Server) restorePart() string { return filepath.Join(s.Engine.DataDir(), "restore-upload.part") }
+func (s *Server) restorePart() string {
+	return filepath.Join(s.Engine.DataDir(), "restore-upload.part")
+}
 
 // fullBackup streams an encrypted copy of the whole data directory. With
 // move=1 the server shuts down afterwards and stays locked when it comes back.
@@ -78,16 +81,18 @@ func (s *Server) movedAt() string {
 // restoreGuard lets a restore through only on a server that was never set up,
 // and only with the setup code from the log.
 func (s *Server) restoreGuard(r *http.Request, code string) error {
-	key := "setup:" + s.clientIP(r)
-	if s.Auth.Limiter.Blocked(key) > 0 {
-		return httpError{http.StatusTooManyRequests, "zu viele Fehlversuche"}
+	key := "setup:" + auth.IPKey(s.clientIP(r))
+	leave, err := s.attempt(key)
+	if err != nil {
+		return err
 	}
+	defer leave()
 	if user, err := s.Auth.User(); err != nil {
 		return err
 	} else if user != nil {
 		return httpError{http.StatusConflict, "ist bereits eingerichtet, ein Backup lässt sich nur auf einem neuen Server einspielen"}
 	}
-	if code != s.SetupCode {
+	if !s.isSetupCode(code) {
 		s.Auth.Limiter.Fail(key)
 		return httpError{http.StatusForbidden, "Einrichtungscode ist falsch (steht im Container-Log)"}
 	}
@@ -151,10 +156,12 @@ func (s *Server) restoreApply(w http.ResponseWriter, r *http.Request) error {
 		return badRequest("Das ist keine Komplett-Backup-Datei (.telexfull)")
 	}
 	f.Seek(0, io.SeekStart)
-	key := "unlock:" + s.clientIP(r)
-	if d := s.Auth.Limiter.Blocked(key); d > 0 {
-		return httpError{http.StatusTooManyRequests, "zu viele Fehlversuche, bitte " + d.Round(time.Second).String() + " warten"}
+	key := "unlock:" + auth.IPKey(s.clientIP(r))
+	leave, err := s.attempt(key)
+	if err != nil {
+		return err
 	}
+	defer leave()
 	m, err := files.UnpackFullBackup(f, in.Passphrase, s.Engine.DataDir())
 	if errors.Is(err, vault.ErrWrongPassphrase) {
 		s.Auth.Limiter.Fail(key)

@@ -1,5 +1,5 @@
 <script>
-  import { api, post } from './api.js'
+  import { api, copyText, formatSize, post } from './api.js'
   import Dialog from './Dialog.svelte'
   import { getTheme, setTheme } from './theme.js'
 
@@ -27,6 +27,26 @@
   let botToken = $state('')
   let botBusy = $state(false)
   let moveAway = $state(false)
+  let recovery = $state([])
+  let sftpKeys = $state('')
+  let keysCurrent = $state('')
+  let autoLock = $state(0)
+  let autoVerify = $state(7)
+
+  const LOCK_TIMES = [
+    [0, 'Nie'],
+    [15, 'Nach 15 Minuten'],
+    [60, 'Nach 1 Stunde'],
+    [240, 'Nach 4 Stunden'],
+    [720, 'Nach 12 Stunden'],
+    [1440, 'Nach 1 Tag'],
+  ]
+  const VERIFY_TIMES = [
+    [0, 'Nie'],
+    [1, 'Täglich'],
+    [7, 'Wöchentlich'],
+    [30, 'Monatlich'],
+  ]
 
   // The browser saves the stream itself; with a move the server shuts down
   // once the download is complete.
@@ -74,6 +94,9 @@
     loadSessions().catch(() => {})
     info = await api('/settings')
     blockMiB = info.blockMiB
+    sftpKeys = info.sftpKeys ?? ''
+    autoLock = info.autoLock
+    autoVerify = info.autoVerify
     limitUp = toMiB(info.limitUp)
     limitDown = toMiB(info.limitDown)
     if (info.bots) bots = await api('/settings/bots')
@@ -131,7 +154,7 @@
     try {
       await fn()
       message = success
-      current = next = sftpCurrent = sftpPassword = totpCurrent = davCurrent = davPassword = ''
+      current = next = sftpCurrent = sftpPassword = totpCurrent = davCurrent = davPassword = keysCurrent = ''
       await load()
     } catch (err) {
       error = err.message
@@ -157,7 +180,7 @@
   const disableDav = () => run(() => post('/settings/webdav', { current: davCurrent, password: '' }), 'WebDAV ist aus, der Port ist geschlossen.')
   const davUrl = $derived(info?.webdavPort ? `https://${location.hostname}:${info.webdavPort}/` : '')
 
-  const disableSftp = () => run(() => post('/settings/sftp', { current: sftpCurrent, password: '' }), 'SFTP ist aus, der Port ist geschlossen.')
+  const disableSftp = () => run(() => post('/settings/sftp', { current: sftpCurrent, password: '' }), info.sftpKeys ? 'SFTP-Kennwort entfernt. Die Anmeldung geht nur noch mit Schlüssel.' : 'SFTP ist aus, der Port ist geschlossen.')
   const MIB = 1 << 20
   const toMiB = (bytes) => Math.round((bytes / MIB) * 10) / 10
   const saveLimits = (e) => {
@@ -166,15 +189,36 @@
   }
   const saveBlocks = () => run(() => post('/settings/blocks', { mib: Number(blockMiB) }), 'Segmentgröße gespeichert. Sie gilt für neue Uploads.')
 
-  const beginTotp = () => run(async () => (totp = await post('/settings/totp/begin')), '')
+  function beginTotp(e) {
+    e.preventDefault()
+    recovery = []
+    run(async () => (totp = await post('/settings/totp/begin', { current: totpCurrent })), '')
+  }
   const confirmTotp = () => run(async () => {
-    await post('/settings/totp/confirm', { code: totpCode.trim() })
+    recovery = (await post('/settings/totp/confirm', { code: totpCode.trim() })).recovery
     totp = null
     totpCode = ''
   }, 'Zwei-Faktor-Anmeldung ist aktiv.')
 
+  function saveKeys(e) {
+    e.preventDefault()
+    run(() => post('/settings/sftp/keys', { current: keysCurrent, keys: sftpKeys }), 'SSH-Schlüssel gespeichert.')
+  }
+  const saveAutoLock = () => run(() => post('/settings/autolock', { minutes: Number(autoLock) }), 'Automatisches Sperren gespeichert.')
+  const saveAutoVerify = () => run(() => post('/settings/autoverify', { days: Number(autoVerify) }), 'Regelmäßige Prüfung gespeichert.')
+  const saveNotify = (e) => {
+    const on = e.currentTarget.checked
+    run(() => post('/settings/notify', { on }), on ? 'Benachrichtigungen sind an.' : 'Benachrichtigungen sind aus.')
+  }
+  const testNotify = () => run(() => post('/settings/notify/test'), 'Gesendet. Die Erinnerung kommt in etwa 30 Sekunden bei Telegram an.')
+  function newCert() {
+    if (!confirm('Neues Zertifikat erstellen? Alle Geräte, die WebDAV nutzen, müssen es neu importieren.')) return
+    run(() => post('/settings/webdav/cert'), 'Neues Zertifikat erstellt. Lade es herunter und importiere es auf deinen Geräten.')
+  }
+
   function disableTotp(e) {
     e.preventDefault()
+    recovery = []
     run(() => post('/settings/totp/disable', { current: totpCurrent }), 'Zwei-Faktor-Anmeldung ist aus.')
   }
 </script>
@@ -193,6 +237,7 @@
           <dt>Telegram</dt><dd>{app.telegram?.user ?? 'nicht verbunden'}</dd>
           <dt>Segmentgröße</dt><dd>{info.blockMiB} MiB</dd>
           <dt>Letztes Backup</dt><dd>{info.backupAt ? new Date(info.backupAt).toLocaleString('de-DE') : 'Noch keines'}</dd>
+          {#if info.diskFree >= 0}<dt>Frei auf dem Server</dt><dd>{formatSize(info.diskFree)}</dd>{/if}
           <dt>Zwei-Faktor</dt><dd>{info.totpEnabled ? 'Aktiv' : 'Aus'}</dd>
           <dt>SFTP</dt><dd>{info.sftpEnabled ? 'Aktiv' : 'Aus'}</dd>
           <dt>WebDAV</dt><dd>{info.webdavEnabled ? 'Aktiv' : 'Aus'}</dd>
@@ -204,6 +249,14 @@
             <option value="dark">Dunkel</option>
           </select>
         </label>
+        {#if info.canNotify}
+          <section>
+            <h3>Benachrichtigungen</h3>
+            <p>Meldet neue Anmeldungen, gesperrte Fehlversuche, hängende Uploads, fehlgeschlagene Backups und fehlende Dateien als Erinnerung in „Gespeicherte Nachrichten“ bei Telegram. Dateinamen stehen darin im Klartext.</p>
+            <label class="check"><input type="checkbox" checked={info.notify} onchange={saveNotify} /> Über Telegram benachrichtigen</label>
+            <button class="secondary" onclick={testNotify}>Testnachricht senden</button>
+          </section>
+        {/if}
       {:else if tab === 'storage'}
         <section>
           <h3>Segmentgröße</h3>
@@ -261,6 +314,17 @@
         {/if}
 
         <section>
+          <h3>Regelmäßige Prüfung</h3>
+          <p>Fragt Telegram, ob alle Dateien noch vollständig da sind, ohne sie herunterzuladen.{info.autoVerifyAt ? ` Zuletzt am ${new Date(info.autoVerifyAt * 1000).toLocaleString('de-DE')}.` : ''}</p>
+          <label>Alle Dateien prüfen
+            <select bind:value={autoVerify} onchange={saveAutoVerify}>
+              {#if !VERIFY_TIMES.some(([d]) => d === info.autoVerify)}<option value={info.autoVerify}>Alle {info.autoVerify} Tage</option>{/if}
+              {#each VERIFY_TIMES as [days, label]}<option value={days}>{label}</option>{/each}
+            </select>
+          </label>
+        </section>
+
+        <section>
           <h3>Backup der Metadaten</h3>
           <p>{info.backupAt ? `Letztes Backup: ${new Date(info.backupAt).toLocaleString('de-DE')}` : 'Noch kein Backup'}. Backups liegen verschlüsselt im Speicherkanal.</p>
           <button class="secondary" onclick={() => run(() => post('/backup'), 'Backup wurde gespeichert.')}>Jetzt sichern</button>
@@ -292,6 +356,17 @@
         </section>
 
         <section>
+          <h3>Tresor automatisch sperren</h3>
+          <p>Ohne Nutzung wird der Schlüssel vergessen und die Passphrase wieder benötigt. Bis dahin ruhen auch Freigaben, SFTP und WebDAV. Laufende Übertragungen werden abgewartet.</p>
+          <label>Sperren
+            <select bind:value={autoLock} onchange={saveAutoLock}>
+              {#if !LOCK_TIMES.some(([m]) => m === info.autoLock)}<option value={info.autoLock}>Nach {info.autoLock} Minuten</option>{/if}
+              {#each LOCK_TIMES as [minutes, label]}<option value={minutes}>{label}</option>{/each}
+            </select>
+          </label>
+        </section>
+
+        <section>
           <h3>Zugangsdaten ändern</h3>
           <form onsubmit={saveCredential}>
             <label>Was ändern?
@@ -309,32 +384,47 @@
         <section>
           <h3>Zwei-Faktor-Anmeldung</h3>
           {#if info.totpEnabled}
-            <p>Aktiv.</p>
+            {#if recovery.length}
+              <p>Bewahre diese Wiederherstellungscodes sicher auf. Jeder ersetzt einmal den Code aus der App, falls dein Handy weg ist. Sie werden nur jetzt angezeigt.</p>
+              <code class="codes">{recovery.join('\n')}</code>
+              <button class="secondary copy" onclick={() => copyText(recovery.join('\n'))}>Codes kopieren</button>
+            {:else}
+              <p>Aktiv, noch {info.recoveryLeft} Wiederherstellungscodes übrig.{info.recoveryLeft < 3 ? ' Für neue Codes schalte 2FA ab und richte es neu ein.' : ''}</p>
+            {/if}
             <form onsubmit={disableTotp}>
               <label>Aktuelles Web-Kennwort<input type="password" bind:value={totpCurrent} required autocomplete="current-password" /></label>
               <button class="secondary">Abschalten</button>
             </form>
           {:else if totp}
-            <p>Trage diesen Schlüssel in deine Authenticator-App ein:</p>
+            <p>Scanne den Code mit deiner Authenticator-App oder trage den Schlüssel von Hand ein:</p>
+            {#if totp.qr}<img class="qr" src={totp.qr} alt="QR-Code für die Authenticator-App" />{/if}
             <code>{totp.secret}</code>
             <label>Code aus der App<input bind:value={totpCode} inputmode="numeric" autocomplete="one-time-code" /></label>
             <button class="secondary" onclick={confirmTotp}>Bestätigen</button>
           {:else}
             <p>Aus. Bei der Anmeldung wird nur das Kennwort abgefragt.</p>
-            <button class="secondary" onclick={beginTotp}>Einrichten</button>
+            <form onsubmit={beginTotp}>
+              <label>Aktuelles Web-Kennwort<input type="password" bind:value={totpCurrent} required autocomplete="current-password" /></label>
+              <button class="secondary">Einrichten</button>
+            </form>
           {/if}
         </section>
       {:else}
         <section>
           <h3>SFTP</h3>
-          <p>{info.sftpEnabled ? `Aktiv, Benutzer „${info.username}“, Port 2222.` : 'Aus, der Port ist geschlossen. Mit einem Kennwort wird SFTP eingeschaltet.'}</p>
+          <p>{info.sftpEnabled ? `Aktiv, Benutzer „${info.username}“, Port 2222.` : 'Aus, der Port ist geschlossen. Mit einem Kennwort oder einem SSH-Schlüssel wird SFTP eingeschaltet.'}</p>
           <form onsubmit={saveSftp}>
             <label>Aktuelles Web-Kennwort<input type="password" bind:value={sftpCurrent} required autocomplete="current-password" /></label>
-            <label>{info.sftpEnabled ? 'Neues SFTP-Kennwort' : 'SFTP-Kennwort'}<input type="password" bind:value={sftpPassword} required autocomplete="new-password" /></label>
+            <label>{info.sftpPassword ? 'Neues SFTP-Kennwort' : 'SFTP-Kennwort'}<input type="password" bind:value={sftpPassword} required autocomplete="new-password" /></label>
             <div class="row">
-              <button class="secondary">{info.sftpEnabled ? 'Kennwort ändern' : 'SFTP einschalten'}</button>
-              {#if info.sftpEnabled}<button type="button" class="secondary" disabled={!sftpCurrent} onclick={disableSftp}>SFTP abschalten</button>{/if}
+              <button class="secondary">{info.sftpPassword ? 'Kennwort ändern' : 'Kennwort setzen'}</button>
+              {#if info.sftpPassword}<button type="button" class="secondary" disabled={!sftpCurrent} onclick={disableSftp}>{info.sftpKeys ? 'Kennwort entfernen' : 'SFTP abschalten'}</button>{/if}
             </div>
+          </form>
+          <form class="token" onsubmit={saveKeys}>
+            <label>Öffentliche SSH-Schlüssel, einer pro Zeile<textarea rows="3" bind:value={sftpKeys} placeholder="ssh-ed25519 AAAA… name" spellcheck="false" autocomplete="off"></textarea></label>
+            <label>Aktuelles Web-Kennwort<input type="password" bind:value={keysCurrent} required autocomplete="current-password" /></label>
+            <button class="secondary">Schlüssel speichern</button>
           </form>
         </section>
 
@@ -348,7 +438,8 @@
                 <p>{info.webdavCert.own ? 'Eigenes Zertifikat' : 'Selbst erstelltes Zertifikat'} für {info.webdavCert.hosts.join(', ')}, gültig bis {new Date(info.webdavCert.notAfter * 1000).toLocaleDateString('de-DE')}.{info.webdavCert.own ? '' : ' Damit Windows, macOS oder dein Programm ihm vertraut, importiere es einmal als vertrauenswürdige Stammzertifizierungsstelle.'}</p>
                 <p>Fingerabdruck (SHA-256):</p>
                 <code>{info.webdavCert.fingerprint}</code>
-                {#if !info.webdavCert.own}<a class="button secondary" href="/api/settings/webdav/cert" download>Zertifikat herunterladen</a>{/if}
+                {#if !info.webdavCert.own}<a class="button secondary" href="/api/settings/webdav/cert" download>Zertifikat herunterladen</a>
+                  <button class="secondary" onclick={newCert}>Neu erstellen</button>{/if}
               </div>
             {:else if info.webdavError}
               <p class="err">Zertifikat: {info.webdavError}</p>
@@ -469,6 +560,26 @@
     border-radius: 4px;
     overflow-wrap: anywhere;
     user-select: all;
+  }
+  .codes {
+    white-space: pre-line;
+    font-variant-numeric: tabular-nums;
+  }
+  .copy {
+    margin-bottom: 12px;
+  }
+  .qr {
+    display: block;
+    width: 200px;
+    max-width: 100%;
+    margin-bottom: 10px;
+    border-radius: 4px;
+  }
+  textarea {
+    width: 100%;
+    box-sizing: border-box;
+    resize: vertical;
+    font: 12px/1.5 Consolas, 'Cascadia Mono', monospace;
   }
   .ok {
     color: var(--text);

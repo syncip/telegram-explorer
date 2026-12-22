@@ -72,10 +72,11 @@ type liveDoc struct {
 }
 
 type liveHub struct {
-	mu   sync.Mutex
-	docs map[int64]*liveDoc // by every version id the session went through
-	once sync.Once
-	stop chan struct{}
+	mu    sync.Mutex
+	docs  map[int64]*liveDoc // by every version id the session went through
+	once  sync.Once
+	stop  chan struct{}
+	ended chan struct{} // closed once the loop has returned
 }
 
 func (d *liveDoc) version() int { return len(d.updates) }
@@ -89,6 +90,7 @@ func (s *Server) liveInit() {
 	s.live.once.Do(func() {
 		s.live.docs = map[int64]*liveDoc{}
 		s.live.stop = make(chan struct{})
+		s.live.ended = make(chan struct{})
 		go s.liveLoop()
 	})
 }
@@ -391,6 +393,7 @@ func (s *Server) liveLeave(w http.ResponseWriter, r *http.Request) error {
 
 // liveLoop writes drafts, stores files and ends sessions nobody uses.
 func (s *Server) liveLoop() {
+	defer close(s.live.ended)
 	t := time.NewTicker(liveTick)
 	defer t.Stop()
 	for {
@@ -437,6 +440,13 @@ func (s *Server) liveDocs() []*liveDoc {
 	return out
 }
 
+// liveOpen reports whether somebody edits this file right now.
+func (s *Server) liveOpen(id int64) bool {
+	s.live.mu.Lock()
+	defer s.live.mu.Unlock()
+	return s.live.docs[id] != nil
+}
+
 func (s *Server) liveDrop(d *liveDoc) {
 	for id, x := range s.live.docs {
 		if x == d {
@@ -449,6 +459,8 @@ func (s *Server) liveDrop(d *liveDoc) {
 	d.notify()
 }
 
+const draftPurpose = "draft"
+
 // draft is what a crash leaves behind for liveRecover.
 type draft struct {
 	Node    int64  `json:"node"`
@@ -457,11 +469,20 @@ type draft struct {
 	Content []byte `json:"content"`
 }
 
+// Drafts are encrypted, because the file they belong to may be.
 func (s *Server) liveDraft(d *liveDoc) {
+	v := s.Engine.Vault()
+	if v == nil {
+		return
+	}
 	if err := os.MkdirAll(s.draftDir(), 0o700); err != nil {
 		return
 	}
 	data, _ := json.Marshal(draft{Node: d.node.ID, Parent: d.node.ParentID, Name: d.node.Name, Content: fileOf(d.text, d.bom, d.crlf)})
+	data, err := v.Seal(draftPurpose, data)
+	if err != nil {
+		return
+	}
 	tmp := s.draftPath(d) + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o600); err == nil && os.Rename(tmp, s.draftPath(d)) == nil {
 		d.drafted = d.version()
@@ -535,8 +556,17 @@ func (s *Server) liveRecover() {
 	paths, _ := filepath.Glob(filepath.Join(s.draftDir(), "*.json"))
 	for _, p := range paths {
 		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		if v := s.Engine.Vault(); v == nil {
+			return
+		} else if plain, err := v.Open(draftPurpose, data); err == nil {
+			data = plain // older versions wrote drafts unencrypted
+		}
 		var dr draft
-		if err != nil || json.Unmarshal(data, &dr) != nil {
+		if json.Unmarshal(data, &dr) != nil {
+			s.Engine.Store.Log(store.LevelError, store.KindSystem, "Entwurf %s ist nicht lesbar", filepath.Base(p))
 			continue
 		}
 		n, err := s.Engine.Store.Get(dr.Node)

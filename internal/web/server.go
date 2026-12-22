@@ -3,6 +3,7 @@ package web
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
@@ -62,6 +63,9 @@ type Server struct {
 	OnRestart func()
 	// OnMoved shuts the server down after a backup for a move.
 	OnMoved func()
+	// OnLock restarts the server in place, which forgets the vault key and ends
+	// everything that works with it.
+	OnLock func()
 
 	streams     streams
 	live        liveHub
@@ -111,6 +115,8 @@ func (s *Server) wrap(h handler) http.HandlerFunc {
 			code = http.StatusBadRequest
 		case errors.Is(err, files.ErrLocked):
 			code = http.StatusLocked
+		case errors.Is(err, files.ErrFull):
+			code = http.StatusInsufficientStorage
 		case errors.Is(err, files.ErrNotReady):
 			code = http.StatusServiceUnavailable
 		case errors.Is(err, context.Canceled):
@@ -136,6 +142,16 @@ func (s *Server) clientIP(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+// attempt starts a check of a secret that must not be guessed. The caller has to
+// call leave once it reported the result to the limiter.
+func (s *Server) attempt(key string) (leave func(), err error) {
+	leave, wait := s.Auth.Limiter.Enter(key)
+	if wait > 0 {
+		return nil, httpError{http.StatusTooManyRequests, "zu viele Fehlversuche, bitte " + max(wait.Round(time.Second), time.Second).String() + " warten"}
+	}
+	return leave, nil
 }
 
 func (s *Server) secure(r *http.Request) bool {
@@ -185,12 +201,14 @@ func (s *Server) open(h handler) http.HandlerFunc {
 		if s.Engine.Vault() == nil {
 			return files.ErrLocked
 		}
+		s.Engine.Touch()
 		return h(w, r)
 	})
 }
 
 // Handler builds the routes.
 func (s *Server) Handler() http.Handler {
+	s.Engine.OnPurge = func(ids []int64) { s.Thumbs.Remove(ids...) }
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /api/state", s.wrap(s.state))
@@ -198,6 +216,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/login", s.wrap(s.login))
 	mux.HandleFunc("POST /api/logout", s.authed(s.logout))
 	mux.HandleFunc("POST /api/unlock", s.authed(s.unlock))
+	mux.HandleFunc("POST /api/lock", s.open(s.lock))
 	mux.HandleFunc("GET /api/events", s.authed(s.events))
 	mux.HandleFunc("GET /api/sessions", s.authed(s.listSessions))
 	mux.HandleFunc("DELETE /api/sessions/{id}", s.authed(s.revokeSession))
@@ -220,6 +239,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/live/{id}/leave", s.open(s.liveLeave))
 	mux.HandleFunc("POST /api/nodes/{id}/mkdir", s.open(s.mkdir))
 	mux.HandleFunc("PATCH /api/nodes/{id}", s.open(s.patchNode))
+	mux.HandleFunc("GET /api/nodes/{id}/versions", s.open(s.versions))
+	mux.HandleFunc("POST /api/nodes/{id}/versions/{version}", s.open(s.restoreVersion))
 	mux.HandleFunc("POST /api/nodes/{id}/retry", s.open(s.retry))
 	mux.HandleFunc("DELETE /api/nodes/{id}/shares", s.open(s.endSharesOf))
 	mux.HandleFunc("POST /api/verify", s.open(s.startVerify))
@@ -253,7 +274,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/settings/password", s.open(s.setPassword))
 	mux.HandleFunc("POST /api/settings/passphrase", s.open(s.setPassphrase))
 	mux.HandleFunc("POST /api/settings/sftp", s.open(s.setSFTP))
+	mux.HandleFunc("POST /api/settings/sftp/keys", s.open(s.setSFTPKeys))
 	mux.HandleFunc("POST /api/settings/webdav", s.open(s.setWebDAV))
+	mux.HandleFunc("POST /api/settings/webdav/cert", s.open(s.newWebDAVCert))
+	mux.HandleFunc("POST /api/settings/autolock", s.open(s.setAutoLock))
+	mux.HandleFunc("POST /api/settings/autoverify", s.open(s.setAutoVerify))
+	mux.HandleFunc("POST /api/settings/notify", s.open(s.setNotify))
+	mux.HandleFunc("POST /api/settings/notify/test", s.open(s.testNotify))
 	mux.HandleFunc("GET /api/settings/webdav/cert", s.open(s.webdavCert))
 	mux.HandleFunc("POST /api/settings/blocks", s.open(s.setBlocks))
 	mux.HandleFunc("POST /api/settings/limits", s.open(s.setLimits))
@@ -272,7 +299,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /s/{token}", s.shareUnlock)
 	mux.HandleFunc("GET /s/{token}/dl", s.shareDownload)
 
-	mux.Handle("/", http.FileServerFS(s.UI))
+	mux.Handle("/", static(s.UI))
 	return headers(mux)
 }
 
@@ -313,21 +340,27 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) error {
 	return writeJSON(w, out)
 }
 
+func (s *Server) isSetupCode(code string) bool {
+	return subtle.ConstantTimeCompare([]byte(code), []byte(s.SetupCode)) == 1
+}
+
 func (s *Server) setup(w http.ResponseWriter, r *http.Request) error {
 	var in struct{ SetupCode, Username, Password, Passphrase string }
 	if err := readJSON(r, &in); err != nil {
 		return err
 	}
-	key := "setup:" + s.clientIP(r)
-	if s.Auth.Limiter.Blocked(key) > 0 {
-		return httpError{http.StatusTooManyRequests, "zu viele Fehlversuche"}
+	key := "setup:" + auth.IPKey(s.clientIP(r))
+	leave, err := s.attempt(key)
+	if err != nil {
+		return err
 	}
+	defer leave()
 	if user, err := s.Auth.User(); err != nil {
 		return err
 	} else if user != nil {
 		return httpError{http.StatusConflict, "ist bereits eingerichtet"}
 	}
-	if in.SetupCode != s.SetupCode {
+	if !s.isSetupCode(in.SetupCode) {
 		s.Auth.Limiter.Fail(key)
 		return httpError{http.StatusForbidden, "Einrichtungscode ist falsch (steht im Container-Log)"}
 	}
@@ -373,13 +406,18 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 	if err := readJSON(r, &in); err != nil {
 		return err
 	}
-	key := "login:" + s.clientIP(r)
-	if d := s.Auth.Limiter.Blocked(key); d > 0 {
-		return httpError{http.StatusTooManyRequests, "zu viele Fehlversuche, bitte " + d.Round(time.Second).String() + " warten"}
+	key := "login:" + auth.IPKey(s.clientIP(r))
+	leave, err := s.attempt(key)
+	if err != nil {
+		return err
 	}
-	tok, err := s.Auth.Login(in.Username, in.Password, in.Code, s.device(r, in.App, in.Device))
+	defer leave()
+	device := s.device(r, in.App, in.Device)
+	tok, err := s.Auth.Login(in.Username, in.Password, in.Code, device)
 	if errors.Is(err, auth.ErrInvalid) {
-		s.Auth.Limiter.Fail(key)
+		if s.Auth.Limiter.Fail(key) {
+			s.Engine.Notify("Mehrere fehlgeschlagene Anmeldungen von %s, die Adresse ist vorerst gesperrt.", s.clientIP(r))
+		}
 		s.Engine.Store.Log(store.LevelWarn, store.KindLogin, "Fehlgeschlagene Anmeldung von %s", s.clientIP(r))
 		return httpError{http.StatusUnauthorized, err.Error()}
 	}
@@ -387,6 +425,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	s.Auth.Limiter.Success(key)
+	s.Engine.Notify("Neue Anmeldung: %s von %s", device.Name, device.IP)
 	if in.App {
 		s.Engine.Store.Log(store.LevelInfo, store.KindLogin, "Anmeldung der App „%s“ von %s", in.Device, s.clientIP(r))
 		return writeJSON(w, map[string]any{"ok": true, "token": tok})
@@ -474,10 +513,12 @@ func (s *Server) unlock(w http.ResponseWriter, r *http.Request) error {
 	if moved := s.movedAt(); moved != "" && !in.Force {
 		return httpError{http.StatusConflict, "Dieser Server wurde für einen Umzug stillgelegt. Läuft der neue Server schon, benutze nur noch diesen."}
 	}
-	key := "unlock:" + s.clientIP(r)
-	if d := s.Auth.Limiter.Blocked(key); d > 0 {
-		return httpError{http.StatusTooManyRequests, "zu viele Fehlversuche, bitte " + d.Round(time.Second).String() + " warten"}
+	key := "unlock:" + auth.IPKey(s.clientIP(r))
+	leave, err := s.attempt(key)
+	if err != nil {
+		return err
 	}
+	defer leave()
 	header, err := s.Engine.Store.Setting("vault")
 	if err != nil {
 		return err
@@ -498,7 +539,30 @@ func (s *Server) unlock(w http.ResponseWriter, r *http.Request) error {
 	s.Engine.SetVault(v)
 	s.OnUnlock()
 	go s.liveRecover()
+	go s.Thumbs.Sweep(func(id int64) bool {
+		_, err := s.Engine.Store.Get(id)
+		return !errors.Is(err, store.ErrNotFound)
+	})
 	return writeJSON(w, map[string]bool{"ok": true})
+}
+
+// lock closes the vault until the passphrase is entered again.
+func (s *Server) lock(w http.ResponseWriter, r *http.Request) error {
+	if s.OnLock == nil {
+		return httpError{http.StatusNotFound, "Sperren ist hier nicht möglich"}
+	}
+	s.Engine.Store.Log(store.LevelInfo, store.KindSystem, "Tresor gesperrt von %s", s.clientIP(r))
+	if err := writeJSON(w, map[string]bool{"ok": true}); err != nil {
+		return err
+	}
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		s.OnLock()
+	}()
+	return nil
 }
 
 func (s *Server) tgLogin(fn func(TelegramLogin, map[string]string) error) handler {

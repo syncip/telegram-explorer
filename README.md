@@ -38,13 +38,14 @@ A self-hosted file manager with a Windows Explorer look that uses your own Teleg
 - **Download helpers:** bots that download alongside your account, each adding about 5 MB/s. The app can create them at @BotFather itself.
 - **Speed limits:** separate limits for traffic to and from Telegram. The status bar shows the current speed and switches the limit with one click.
 - **SFTP and WebDAV:** browse, upload and download with any SFTP client, or mount the storage as a drive over WebDAV with HTTPS. Both stay off until you switch them on.
-- **File checks:** a quick check asks Telegram whether a file still exists, without a download. A full check downloads it and compares checksums.
+- **File checks:** a quick check asks Telegram whether a file still exists, without a download. A full check downloads it and compares checksums. Once a week the server runs the quick check on everything by itself.
+- **Notifications:** optional reminders in your own Telegram chat about new logins, stuck uploads, failed backups and missing files.
 - **Configurable columns:** date, type, size, encryption, sharing, state, file count, segment count, MD5 and SHA-256.
 - **Activity log:** uploads, downloads, shares, deletions, checks, logins, warnings and errors.
-- **Trash:** deleted files stay for 30 days. A final delete also removes them from Telegram right away.
+- **Trash and older versions:** deleted files stay for 30 days. A final delete also removes them from Telegram right away. Overwritten files keep their older versions just as long, and *Eigenschaften* brings one back.
 - **Automatic metadata backups:** an encrypted copy of the database is stored in your Telegram channel.
 - **Moving to another server:** one encrypted file holds everything the server knows. Restored on a new server, it carries on exactly where the old one stopped, see [Moving to another server](#moving-to-another-server).
-- **Account protection:** login rate limiting and optional two-factor authentication (TOTP).
+- **Account protection:** login rate limiting, optional two-factor authentication (TOTP) with recovery codes, and a vault you can lock by hand or after a time without use.
 - **Small footprint:** one Go binary with an embedded web interface and SQLite. No external database is required.
 
 ## Screenshots
@@ -99,7 +100,7 @@ docker compose logs telex
 
 **5. Finish the setup.** Open <http://127.0.0.1:8080>, enter the setup code and choose a username, a password and an encryption passphrase. Then sign in to Telegram with your phone number. The app creates a private channel called *Telegram Explorer Storage*.
 
-After every restart the passphrase has to be entered once in the browser. Until then, uploads, shares and SFTP are inactive.
+After every restart, and after locking the vault, the passphrase has to be entered once in the browser. Until then, uploads, shares and SFTP are inactive.
 
 > **Keep your passphrase safe.** Without it, encrypted files are lost. Nobody can reset it.
 
@@ -117,6 +118,8 @@ services:
       - "127.0.0.1:8080:8080"
       # Stays closed until SFTP is switched on in the settings.
       - "2222:2222"
+      # WebDAV over HTTPS, closed until WebDAV is switched on in the settings.
+      - "8443:8443"
     volumes:
       - telex-data:/data
     read_only: true
@@ -126,6 +129,9 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    # Keeps a runaway process from taking the whole server down.
+    mem_limit: 2g
+    pids_limit: 512
 
 volumes:
   telex-data:
@@ -163,7 +169,7 @@ Settings are read from environment variables, usually through `.env`.
 | `WEBDAV_HOSTS` | | Names or IPs clients use for WebDAV, comma separated. The self-signed certificate is made out to them and to `localhost`. |
 | `WEBDAV_CERT`, `WEBDAV_KEY` | | Paths to your own certificate and key, for example from Let's Encrypt, mounted into the container. They replace the self-signed certificate. |
 
-Everything else is set in the web interface, including the SFTP password, the segment size, speed limits and two-factor authentication.
+Everything else is set in the web interface, including the SFTP password and keys, the segment size, speed limits and two-factor authentication.
 
 ## Reverse proxy
 
@@ -184,6 +190,9 @@ client_max_body_size 64m;
 proxy_request_buffering off;
 proxy_buffering off;
 proxy_read_timeout 1h;
+proxy_set_header Host $host;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto $scheme;
 ```
 
 **Cloudflare Tunnel** works as well. The browser uploads in 8 MiB pieces, below Cloudflare's 100 MB request limit, and the server answers each piece within seconds, also the last one of a large file: checksums are computed afterwards in the background.
@@ -198,17 +207,20 @@ To run without a proxy, set `TRUST_PROXY=0` and change the port line to `8080:80
 - **Columns:** open *Spalten* or right-click the column header. Drag a column edge to resize it.
 - **Share:** right-click a file and choose *Teilen*. Links open images, videos, audio, PDFs and text directly, and other files start downloading. Folders and links with a download limit show a page with a download button, so that link previews in chat apps do not use up the limit. Active shares are listed under *Freigaben*, where each one can be ended.
 - **Check files:** *Datei prüfen* or *Ordner prüfen* asks Telegram whether every segment still exists with the right size. *Inhalt prüfen* downloads the file and also detects changed content.
+- **Older versions:** when a file is overwritten, the previous one moves to the trash. *Eigenschaften* lists these versions, to download or restore them. Share links move along to the restored version.
+- **Lock the vault:** *Tresor sperren* forgets the key until the passphrase is entered again. Until then uploads, shares, SFTP and WebDAV pause. The settings can do this automatically after a time without use.
+- **Notifications:** switch them on under *Einstellungen*. They arrive as reminders in *Saved Messages* and contain file names in plain text.
 - **Log:** *Protokoll* can be filtered by level and category and keeps the latest 5,000 entries.
 
 ## SFTP
 
-SFTP stays off and its port stays closed until you set a separate SFTP password in the settings. *SFTP abschalten* closes the port again and ends running sessions. Log in with your normal username on port 2222:
+SFTP stays off and its port stays closed until you set a separate SFTP password or add a public SSH key in the settings. Removing both closes the port again. Every change ends running sessions. Log in with your normal username on port 2222:
 
 ```bash
 sftp -P 2222 username@storage.example.com
 ```
 
-Written files first land in temporary storage and are transferred to Telegram when closed. An overwritten file's old version moves to the trash.
+Written files first land in temporary storage and are transferred to Telegram when closed. If the connection breaks before that, the incomplete file is discarded and an existing one stays as it was. An overwritten file's old version moves to the trash.
 
 Plain FTP is deliberately not included, because it sends passwords in clear text.
 
@@ -237,7 +249,7 @@ Without your own certificate the server creates one for these names. Clients onl
 2. **Windows:** open the file, *Install certificate* → *Local machine* → *Trusted Root Certification Authorities*. Then map the drive with `https://server:8443/`.
 3. **macOS:** open it in Keychain Access and set it to *Always trust*. Then *Finder → Go → Connect to Server*.
 
-The certificate lasts 800 days and is renewed automatically 30 days before it runs out or when `WEBDAV_HOSTS` changes. You have to import the new one then.
+The certificate lasts 800 days and is renewed automatically 30 days before it runs out or when `WEBDAV_HOSTS` changes. You have to import the new one then. It is limited to the names it was made for, so its key cannot vouch for other websites. Certificates made by version 2.1 or older lack this limit: choose *Neu erstellen* in the settings once and import the new one.
 
 Windows limits WebDAV downloads to 50 MB by default. To raise it to the maximum of 4 GB, set `FileSizeLimitInBytes` under `HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\WebClient\Parameters` to `4294967295` and restart the *WebClient* service.
 
@@ -283,6 +295,7 @@ Encrypted is the default.
 **What it does not protect against:** encryption happens on the server, not in the browser.
 
 - Files exist in plain text in `/data/stage` until their upload to Telegram has finished.
+- Open files in the live editor keep an encrypted draft in `/data`.
 - File names are stored unencrypted in the database `/data/telex.db`.
 - Anyone who controls the running server can read your files.
 
@@ -306,10 +319,19 @@ Split unencrypted files appear in Telegram as `name.part001`, `name.part002` and
 
 ## Operations
 
-- **Disk space:** the server needs free space for all uploads running at the same time, at least the size of the largest file.
-- **Metadata backups:** every 6 hours, if something changed, an encrypted copy of the database is stored in the channel as `telex-backup-*.telexbk`. The latest 5 are kept.
+- **Disk space:** the server needs free space for all uploads running at the same time, at least the size of the largest file. An upload that does not fit is refused, and 256 MB always stay free.
+- **Metadata backups:** every 6 hours, if something changed, an encrypted copy of the database is stored in the channel as `telex-backup-*.telexbk`. The latest 5 are kept, plus one per day for a week and one per week for about a month.
 - **Trash:** entries are deleted after 30 days, and then also from Telegram.
+- **Regular check:** once a week the server asks Telegram whether all files are still complete. The interval can be changed or switched off in the settings.
 - **Storage channel:** do not delete messages there by hand. A quick check on the folder shows whether something is missing.
+
+### Lost password or second factor
+
+A recovery code replaces the 2FA code once; you get ten of them when you set 2FA up. If the password is gone too, set a new one on the server. This also switches 2FA off and logs every device out. It works while the container runs and does not touch your files or the passphrase.
+
+```bash
+docker compose exec telex telex reset-login
+```
 
 ### Moving to another server
 
@@ -371,4 +393,4 @@ Build the image yourself:
 docker build -t telegram-explorer .
 ```
 
-Every push to `main` builds the image for `linux/amd64` and `linux/arm64` with GitHub Actions and publishes it to [Docker Hub](https://hub.docker.com/r/r600/telegram-explorer).
+GitHub Actions run the tests for every branch and pull request. Every push to `main` that passes them builds the image for `linux/amd64` and `linux/arm64` and publishes it to [Docker Hub](https://hub.docker.com/r/r600/telegram-explorer).

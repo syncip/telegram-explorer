@@ -36,6 +36,8 @@ func (s *Server) CloseStreams() {
 	case <-s.streams.done:
 	default:
 		close(s.streams.done)
+		close(s.live.stop)
+		<-s.live.ended // it must not use the database once that closes
 	}
 }
 

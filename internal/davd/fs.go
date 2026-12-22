@@ -273,6 +273,25 @@ type writeFile struct {
 	encrypted bool
 	once      sync.Once
 	err       error
+	failed    error
+}
+
+func (w *writeFile) Write(p []byte) (int, error) {
+	n, err := w.File.Write(p)
+	if err != nil {
+		w.failed = err
+	}
+	return n, err
+}
+
+// ReadFrom receives the whole upload. The handler closes the file even when the
+// connection broke, so an incomplete one is marked here.
+func (w *writeFile) ReadFrom(r io.Reader) (int64, error) {
+	n, err := io.Copy(w.File, r)
+	if err != nil {
+		w.failed = err
+	}
+	return n, err
 }
 
 // Stat describes the new file, not the stage file behind it.
@@ -287,6 +306,13 @@ func (w *writeFile) Stat() (os.FileInfo, error) {
 // Close commits the file exactly once.
 func (w *writeFile) Close() error {
 	w.once.Do(func() {
+		if w.failed != nil {
+			w.File.Close()
+			os.Remove(w.File.Name())
+			w.err = w.failed
+			w.fs.e.Store.Log(store.LevelWarn, store.KindUpload, "WebDAV-Upload „%s“ abgebrochen und verworfen: %v", w.name, w.failed)
+			return
+		}
 		if w.err = w.File.Close(); w.err != nil {
 			os.Remove(w.File.Name())
 			return

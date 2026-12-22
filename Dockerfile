@@ -24,7 +24,7 @@ COPY --from=app /telex /usr/local/bin/telex
 USER telex
 ENV DATA_DIR=/data
 VOLUME /data
-EXPOSE 8080 2222
+EXPOSE 8080 2222 8443
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
     CMD wget -q -O /dev/null http://127.0.0.1:8080/api/state || exit 1
 ENTRYPOINT ["/usr/local/bin/telex"]

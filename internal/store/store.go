@@ -61,6 +61,8 @@ CREATE TABLE IF NOT EXISTS nodes (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS nodes_unique_name ON nodes(parent_id, name) WHERE trashed_at IS NULL;
 CREATE INDEX IF NOT EXISTS nodes_state ON nodes(state);
+-- The unique index leaves out the trash, so deleting folders needs this one.
+CREATE INDEX IF NOT EXISTS nodes_parent ON nodes(parent_id);
 CREATE TABLE IF NOT EXISTS blocks (
 	node_id INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
 	idx     INTEGER NOT NULL,
@@ -78,6 +80,7 @@ CREATE TABLE IF NOT EXISTS shares (
 	downloads     INTEGER NOT NULL DEFAULT 0,
 	created_at    INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS shares_node ON shares(node_id);
 CREATE TABLE IF NOT EXISTS uploads (
 	id         TEXT PRIMARY KEY,
 	parent_id  INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
@@ -89,6 +92,7 @@ CREATE TABLE IF NOT EXISTS uploads (
 	mtime      INTEGER NOT NULL,
 	created_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS uploads_parent ON uploads(parent_id);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions (
 	hash       TEXT PRIMARY KEY,
@@ -597,6 +601,9 @@ func (s *Store) Move(id, newParent int64, newName string) error {
 		if !n.IsDir {
 			return errors.New("Ziel ist kein Ordner")
 		}
+		if n.TrashedAt != 0 {
+			return errors.New("der Zielordner liegt im Papierkorb")
+		}
 		p = n.ParentID
 	}
 	_, err := s.db.Exec(`UPDATE nodes SET parent_id = ?, name = ? WHERE id = ?`, newParent, newName, id)
@@ -646,43 +653,113 @@ func (s *Store) Restore(id int64) error {
 
 // Purge removes a node and everything below it for good. Its Telegram messages
 // are queued as orphans in the same transaction, so none can be forgotten.
-// It returns the stage files that are no longer needed.
-func (s *Store) Purge(id int64) ([]string, error) {
+// It returns the ids of the removed files and the stage files that are no longer
+// needed.
+func (s *Store) Purge(id int64) (ids []int64, stages []string, err error) {
 	if id == RootID {
-		return nil, errors.New("der Stammordner kann nicht gelöscht werden")
+		return nil, nil, errors.New("der Stammordner kann nicht gelöscht werden")
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer tx.Rollback()
 	const tree = `WITH RECURSIVE t(id) AS (SELECT ? UNION ALL SELECT n.id FROM nodes n JOIN t ON n.parent_id = t.id) `
 	if _, err := tx.Exec(tree+`INSERT OR IGNORE INTO orphans(msg_id) SELECT msg_id FROM blocks WHERE node_id IN (SELECT id FROM t)`, id); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	rows, err := tx.Query(tree+`SELECT stage_path FROM nodes WHERE id IN (SELECT id FROM t) AND stage_path != ''`, id)
+	rows, err := tx.Query(tree+`SELECT id, stage_path FROM nodes WHERE id IN (SELECT id FROM t) AND is_dir = 0`, id)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var stages []string
 	for rows.Next() {
+		var n int64
 		var p string
-		if err := rows.Scan(&p); err != nil {
+		if err := rows.Scan(&n, &p); err != nil {
 			rows.Close()
-			return nil, err
+			return nil, nil, err
 		}
-		stages = append(stages, p)
+		ids = append(ids, n)
+		if p != "" {
+			stages = append(stages, p)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
 	}
 	rows.Close()
 	if _, err := tx.Exec(`DELETE FROM nodes WHERE id = ?`, id); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return stages, tx.Commit()
+	return ids, stages, tx.Commit()
 }
 
 // PurgeBefore returns trash entries older than the cutoff.
 func (s *Store) PurgeBefore(cutoff int64) ([]*Node, error) {
 	return s.nodes(`SELECT `+nodeCols+` FROM nodes WHERE trashed_at IS NOT NULL AND trashed_at < ?`, cutoff)
+}
+
+// Versions returns the older versions of a file: what had the same name in the
+// same folder and is still in the trash, newest first.
+func (s *Store) Versions(n *Node) ([]*Node, error) {
+	return s.nodes(`SELECT `+nodeCols+` FROM nodes WHERE parent_id = ? AND name = ? AND is_dir = 0 AND trashed_at IS NOT NULL ORDER BY trashed_at DESC, id DESC`, n.ParentID, n.Name)
+}
+
+// SwapVersion makes an older version the current one. The current one moves to
+// the trash and its share links go along to the new one.
+func (s *Store) SwapVersion(current, old int64) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE nodes SET trashed_at = ? WHERE id = ? AND is_dir = 0 AND trashed_at IS NULL`, time.Now().Unix(), current)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrNotFound
+	}
+	res, err = tx.Exec(`UPDATE nodes SET trashed_at = NULL WHERE id = ? AND is_dir = 0 AND trashed_at IS NOT NULL
+		AND (parent_id, name) = (SELECT parent_id, name FROM nodes WHERE id = ?)`, old, current)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return ErrNotFound
+	}
+	if _, err := tx.Exec(`UPDATE shares SET node_id = ? WHERE node_id = ?`, old, current); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// StoredBlock is a block together with the file it belongs to.
+type StoredBlock struct {
+	NodeID int64
+	MsgID  int
+	Size   int64
+}
+
+// StoredBlocks returns the blocks of up to limit files outside the trash with an
+// id above after, ordered by file.
+func (s *Store) StoredBlocks(after int64, limit int) ([]StoredBlock, error) {
+	rows, err := s.db.Query(`SELECT node_id, msg_id, size FROM blocks WHERE node_id IN (
+		SELECT id FROM nodes WHERE id > ? AND is_dir = 0 AND state = 'ready' AND size > 0 AND trashed_at IS NULL ORDER BY id LIMIT ?)
+		ORDER BY node_id, idx`, after, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []StoredBlock
+	for rows.Next() {
+		var b StoredBlock
+		if err := rows.Scan(&b.NodeID, &b.MsgID, &b.Size); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
 }
 
 // Descendants returns all live files below a folder with their relative paths.
@@ -853,9 +930,23 @@ func (s *Store) Setting(key string) ([]byte, error) {
 	return v, err
 }
 
+// bookkeeping lists settings the server updates on its own. They must not count
+// as a change, or every reconnect would cause another backup.
+func bookkeeping(key string) bool {
+	switch key {
+	case "tg_session", "backups", "backup_at", "auto_verify_at":
+		return true
+	}
+	return strings.HasPrefix(key, "tg_bot_session_")
+}
+
 // SetSetting stores a raw setting.
 func (s *Store) SetSetting(key string, value []byte) error {
-	_, err := s.db.Exec(`INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value)
+	exec := s.db.Exec
+	if bookkeeping(key) {
+		exec = s.quietExec
+	}
+	_, err := exec(`INSERT INTO settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, value)
 	return err
 }
 

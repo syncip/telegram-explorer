@@ -3,6 +3,7 @@ package web
 import (
 	"archive/zip"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"rsc.io/qr"
 
 	"telegram-explorer/internal/auth"
 	"telegram-explorer/internal/files"
@@ -214,7 +217,6 @@ func (s *Server) purge(w http.ResponseWriter, r *http.Request) error {
 		if err := s.Engine.Purge(id); err != nil {
 			return err
 		}
-		s.Thumbs.Remove(id)
 	}
 	return writeJSON(w, map[string]bool{"ok": true})
 }
@@ -392,13 +394,14 @@ func (s *Server) collect(id int64, entries map[string]*store.Node) error {
 	if err != nil {
 		return err
 	}
+	// A search lists entries of different folders, so names can repeat.
 	if !n.IsDir {
-		entries[n.Name] = n
+		entries[freeName(n.Name, false, entries)] = n
 		return nil
 	}
 	prefix := n.Name
 	if prefix != "" {
-		prefix += "/"
+		prefix = freeName(prefix, true, entries) + "/"
 	}
 	sub, err := s.Engine.Store.Descendants(id, prefix)
 	if err != nil {
@@ -410,11 +413,35 @@ func (s *Server) collect(id int64, entries map[string]*store.Node) error {
 	return nil
 }
 
+// freeName numbers a top-level name that the archive already has.
+func freeName(name string, dir bool, entries map[string]*store.Node) string {
+	taken := func(name string) bool {
+		for k := range entries {
+			if strings.EqualFold(k, name) || len(k) > len(name) && k[len(name)] == '/' && strings.EqualFold(k[:len(name)], name) {
+				return true
+			}
+		}
+		return false
+	}
+	ext := ""
+	if i := strings.LastIndexByte(name, '.'); i > 0 && !dir {
+		ext = name[i:]
+	}
+	out := name
+	for i := 2; taken(out); i++ {
+		out = fmt.Sprintf("%s (%d)%s", strings.TrimSuffix(name, ext), i, ext)
+	}
+	return out
+}
+
 // writeZip streams without compression: most large files do not compress, and a
 // stream needs no space on the server.
 func (s *Server) writeZip(w http.ResponseWriter, r *http.Request, name string, entries map[string]*store.Node) error {
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
+	if r.Method == http.MethodHead {
+		return nil // Building it would fetch everything from Telegram for nothing.
+	}
 	zw := zip.NewWriter(w)
 	names := make([]string, 0, len(entries))
 	for k := range entries {
@@ -475,6 +502,12 @@ func (s *Server) createUpload(w http.ResponseWriter, r *http.Request) error {
 	}
 	if !parent.IsDir {
 		return badRequest("Ziel ist kein Ordner")
+	}
+	if !s.Engine.Store.Alive(parent) {
+		return badRequest("der Zielordner liegt im Papierkorb")
+	}
+	if err := s.Engine.CheckSpace(in.Size); err != nil {
+		return err
 	}
 	if existing, err := s.Engine.Store.Child(in.ParentID, in.Name); err == nil && (!in.Overwrite || existing.IsDir) {
 		return store.ErrExists
@@ -543,6 +576,11 @@ func (s *Server) uploadChunk(w http.ResponseWriter, r *http.Request) error {
 		w.Header().Set("X-Upload-Offset", strconv.FormatInt(u.Received, 10))
 		return httpError{http.StatusConflict, "falscher Offset"}
 	}
+	limit := min(u.Size-offset, maxChunk)
+	// Several uploads can each fit on their own but not together.
+	if err := s.Engine.CheckSpace(limit); err != nil {
+		return err
+	}
 	f, err := os.OpenFile(s.Engine.StagePath(id), os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
@@ -551,7 +589,6 @@ func (s *Server) uploadChunk(w http.ResponseWriter, r *http.Request) error {
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return err
 	}
-	limit := min(u.Size-offset, maxChunk)
 	n, copyErr := io.Copy(f, io.LimitReader(r.Body, limit))
 	// Whatever arrived counts, so an interrupted chunk is not sent twice.
 	if err := f.Sync(); err != nil {
@@ -725,8 +762,11 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) error {
 	}
 	backup, _ := s.Engine.Store.Setting("backup_at")
 	speed := s.Engine.Speed()
-	out := map[string]any{"username": u.Username, "sftpEnabled": u.SFTP != "", "totpEnabled": u.TOTP != "", "backupAt": string(backup), "blockMiB": s.Engine.BlockMiB(),
-		"limitUp": speed.LimitUp, "limitDown": speed.LimitDown, "webdavEnabled": u.WebDAV != "", "bots": s.Bots != nil}
+	out := map[string]any{"username": u.Username, "sftpEnabled": u.SFTP != "" || u.SFTPKeys != "", "totpEnabled": u.TOTP != "", "backupAt": string(backup), "blockMiB": s.Engine.BlockMiB(),
+		"limitUp": speed.LimitUp, "limitDown": speed.LimitDown, "webdavEnabled": u.WebDAV != "", "bots": s.Bots != nil,
+		"sftpPassword": u.SFTP != "", "sftpKeys": u.SFTPKeys, "recoveryLeft": len(u.Recovery), "canLock": s.OnLock != nil,
+		"autoLock": s.Engine.AutoLock(), "autoVerify": s.Engine.AutoVerify(), "autoVerifyAt": s.Engine.AutoVerifyAt(),
+		"canNotify": s.Engine.CanNotify(), "notify": s.Engine.Notifying(), "diskFree": s.Engine.FreeSpace()}
 	if s.WebDAV != nil {
 		_, port, _ := net.SplitHostPort(s.WebDAV.Addr)
 		out["webdavPort"] = port
@@ -741,10 +781,18 @@ func (s *Server) settings(w http.ResponseWriter, r *http.Request) error {
 
 // confirmPassword is required for every change to the credentials, so an
 // unattended session cannot lock the owner out.
-func (s *Server) confirmPassword(u *auth.User, password string) error {
+func (s *Server) confirmPassword(r *http.Request, u *auth.User, password string) error {
+	key := "confirm:" + session(r).ID
+	leave, err := s.attempt(key)
+	if err != nil {
+		return err
+	}
+	defer leave()
 	if !auth.CheckHash(u.Password, password) {
+		s.Auth.Limiter.Fail(key)
 		return httpError{http.StatusForbidden, "aktuelles Kennwort ist falsch"}
 	}
+	s.Auth.Limiter.Success(key)
 	return nil
 }
 
@@ -757,7 +805,7 @@ func (s *Server) setPassword(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if err := s.confirmPassword(u, in.Current); err != nil {
+	if err := s.confirmPassword(r, u, in.Current); err != nil {
 		return err
 	}
 	if len(in.Password) < minPassword {
@@ -785,7 +833,7 @@ func (s *Server) setPassphrase(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if err := s.confirmPassword(u, in.Current); err != nil {
+	if err := s.confirmPassword(r, u, in.Current); err != nil {
 		return err
 	}
 	if len(in.Passphrase) < minPassphrase {
@@ -810,7 +858,7 @@ func (s *Server) setSFTP(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if err := s.confirmPassword(u, in.Current); err != nil {
+	if err := s.confirmPassword(r, u, in.Current); err != nil {
 		return err
 	}
 	if in.Password == "" {
@@ -826,7 +874,9 @@ func (s *Server) setSFTP(w http.ResponseWriter, r *http.Request) error {
 	if err := s.Auth.Save(u); err != nil {
 		return err
 	}
-	if in.Password == "" {
+	if in.Password == "" && u.SFTPKeys != "" {
+		s.Engine.Store.Log(store.LevelInfo, store.KindSystem, "SFTP-Kennwort entfernt")
+	} else if in.Password == "" {
 		s.Engine.Store.Log(store.LevelInfo, store.KindSystem, "SFTP abgeschaltet")
 	} else {
 		s.Engine.Store.Log(store.LevelInfo, store.KindSystem, "SFTP-Kennwort gesetzt")
@@ -851,7 +901,7 @@ func (s *Server) setWebDAV(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if err := s.confirmPassword(u, in.Current); err != nil {
+	if err := s.confirmPassword(r, u, in.Current); err != nil {
 		return err
 	}
 	if in.Password == "" {
@@ -931,11 +981,29 @@ func limitText(rate int64) string {
 }
 
 func (s *Server) totpBegin(w http.ResponseWriter, r *http.Request) error {
+	var in struct{ Current string }
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	u, err := s.Auth.User()
+	if err != nil {
+		return err
+	}
+	if err := s.confirmPassword(r, u, in.Current); err != nil {
+		return err
+	}
+	if u.TOTP != "" {
+		return httpError{http.StatusConflict, "ist bereits aktiv, zum Wechseln zuerst abschalten"}
+	}
 	secret, uri, err := s.Auth.BeginTOTP()
 	if err != nil {
 		return err
 	}
-	return writeJSON(w, map[string]string{"secret": secret, "uri": uri})
+	out := map[string]string{"secret": secret, "uri": uri}
+	if code, err := qr.Encode(uri, qr.M); err == nil {
+		out["qr"] = "data:image/png;base64," + base64.StdEncoding.EncodeToString(code.PNG())
+	}
+	return writeJSON(w, out)
 }
 
 func (s *Server) totpConfirm(w http.ResponseWriter, r *http.Request) error {
@@ -943,10 +1011,12 @@ func (s *Server) totpConfirm(w http.ResponseWriter, r *http.Request) error {
 	if err := readJSON(r, &in); err != nil {
 		return err
 	}
-	if err := s.Auth.ConfirmTOTP(in.Code); err != nil {
+	codes, err := s.Auth.ConfirmTOTP(strings.TrimSpace(in.Code))
+	if err != nil {
 		return badRequest(err.Error())
 	}
-	return writeJSON(w, map[string]bool{"ok": true})
+	s.Engine.Store.Log(store.LevelInfo, store.KindLogin, "Zwei-Faktor-Anmeldung eingeschaltet")
+	return writeJSON(w, map[string]any{"ok": true, "recovery": codes})
 }
 
 func (s *Server) totpDisable(w http.ResponseWriter, r *http.Request) error {
@@ -958,10 +1028,10 @@ func (s *Server) totpDisable(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if err := s.confirmPassword(u, in.Current); err != nil {
+	if err := s.confirmPassword(r, u, in.Current); err != nil {
 		return err
 	}
-	u.TOTP = ""
+	u.TOTP, u.Recovery = "", nil
 	if err := s.Auth.Save(u); err != nil {
 		return err
 	}

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	_ "image/gif"
 	"image/jpeg"
 	_ "image/png"
@@ -18,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -35,6 +37,9 @@ const Size = 480
 
 const (
 	maxImageBytes = 60 << 20
+	// maxDecoded limits the memory a decoded image takes. A small file can
+	// claim to be huge.
+	maxDecoded    = 384 << 20
 	quality       = 80
 	ffmpegTimeout = time.Minute
 )
@@ -146,14 +151,26 @@ func (m *Maker) FromFile(n *store.Node, path string) {
 	go m.make(context.Background(), n, path)
 }
 
-// Remove drops the cached previews of a node.
-func (m *Maker) Remove(id int64) {
+// Remove drops the cached previews of nodes.
+func (m *Maker) Remove(ids ...int64) {
+	gone := map[int64]bool{}
+	for _, id := range ids {
+		gone[id] = true
+	}
+	m.Sweep(func(id int64) bool { return !gone[id] })
+}
+
+// Sweep drops previews of files that no longer exist.
+func (m *Maker) Sweep(exists func(id int64) bool) {
 	if m == nil {
 		return
 	}
-	matches, _ := filepath.Glob(filepath.Join(m.Dir, fmt.Sprintf("%d-*", id)))
-	for _, p := range matches {
-		os.Remove(p)
+	entries, _ := os.ReadDir(m.Dir)
+	for _, entry := range entries {
+		prefix, _, _ := strings.Cut(entry.Name(), "-")
+		if id, err := strconv.ParseInt(prefix, 10, 64); err == nil && !exists(id) {
+			os.Remove(filepath.Join(m.Dir, entry.Name()))
+		}
 	}
 }
 
@@ -242,6 +259,9 @@ func (m *Maker) render(ctx context.Context, n *store.Node, local string) ([]byte
 		if err != nil {
 			return nil, err
 		}
+		if tooLarge(raw) {
+			return nil, ErrNone
+		}
 		if out, err := fromImage(raw); err == nil {
 			return out, nil
 		}
@@ -298,8 +318,13 @@ func (m *Maker) ffmpeg(ctx context.Context, input, at string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, ffmpegTimeout)
 	defer cancel()
 	scale := fmt.Sprintf("scale='if(gt(iw,ih),min(%d,iw),-2)':'if(gt(iw,ih),-2,min(%d,ih))'", Size, Size)
+	// A crafted playlist must not make ffmpeg open other files or addresses.
+	protocols := "file"
+	if strings.HasPrefix(input, "http://") {
+		protocols = "http,tcp"
+	}
 	cmd := exec.CommandContext(ctx, m.FFmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
-		"-ss", at, "-i", input, "-frames:v", "1", "-vf", scale,
+		"-protocol_whitelist", protocols, "-ss", at, "-i", input, "-frames:v", "1", "-vf", scale,
 		"-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "4", "-")
 	var out, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &stderr
@@ -330,6 +355,24 @@ func serve(src Source, mtime time.Time) (string, func(), error) {
 	})}
 	go srv.Serve(ln)
 	return "http://" + ln.Addr().String() + secret, func() { srv.Close() }, nil
+}
+
+// tooLarge reports whether decoding an image would take too much memory.
+func tooLarge(raw []byte) bool {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return false
+	}
+	bytes := int64(4)
+	switch cfg.ColorModel {
+	case color.YCbCrModel:
+		bytes = 3
+	case color.GrayModel:
+		bytes = 1
+	case color.RGBA64Model, color.NRGBA64Model:
+		bytes = 8
+	}
+	return cfg.Width > 0 && int64(cfg.Height) > maxDecoded/bytes/int64(cfg.Width)
 }
 
 func fromImage(raw []byte) ([]byte, error) {

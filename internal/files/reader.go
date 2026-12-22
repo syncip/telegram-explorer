@@ -48,7 +48,14 @@ func (e *Engine) Open(ctx context.Context, n *store.Node) (*Reader, error) {
 	if n.IsDir {
 		return nil, errors.New("ist ein Ordner")
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	e.Touch()
+	ctx, stop := context.WithCancel(ctx)
+	e.readers.Add(1)
+	cancel := sync.OnceFunc(func() {
+		stop()
+		e.readers.Add(-1)
+		e.Touch()
+	})
 	r := &Reader{e: e, node: n, ctx: ctx, cancel: cancel, cache: map[int64]*fetch{}}
 	if n.StagePath != "" {
 		f, err := os.Open(n.StagePath)

@@ -103,6 +103,20 @@ func (s *Server) Sync() error {
 	return nil
 }
 
+// NewCert replaces the self-signed certificate. Clients have to import it again.
+func (s *Server) NewCert() error {
+	if s.CertFile != "" || s.KeyFile != "" {
+		return errors.New("es ist ein eigenes Zertifikat eingestellt")
+	}
+	if err := s.Engine.Store.DeleteSetting(certSetting); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.stop()
+	s.mu.Unlock()
+	return s.Sync()
+}
+
 func (s *Server) stop() {
 	if s.server == nil {
 		return
@@ -134,14 +148,23 @@ func (s *Server) authorized(w http.ResponseWriter, r *http.Request) bool {
 	if err != nil {
 		host = r.RemoteAddr
 	}
-	key := "webdav:" + host
-	if s.Auth.Limiter.Blocked(key) > 0 {
-		http.Error(w, "zu viele Fehlversuche", http.StatusTooManyRequests)
-		return false
-	}
+	key := "webdav:" + auth.IPKey(host)
 	user, pass, ok := r.BasicAuth()
-	if ok && s.remembered(user, pass) {
-		return true
+	if ok {
+		if s.Auth.Limiter.Blocked(key) == 0 && s.remembered(user, pass) {
+			return true
+		}
+		leave, wait := s.Auth.Limiter.Enter(key)
+		if wait > 0 {
+			http.Error(w, "zu viele Fehlversuche", http.StatusTooManyRequests)
+			return false
+		}
+		defer leave()
+		// Clients open several connections at once; another one may have
+		// logged in while this one waited.
+		if s.remembered(user, pass) {
+			return true
+		}
 	}
 	if ok && s.Auth.CheckWebDAV(user, pass) {
 		s.Auth.Limiter.Success(key)

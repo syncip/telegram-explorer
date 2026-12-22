@@ -61,10 +61,16 @@ func main() {
 		}
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "reset-login" {
+		if err := resetLogin(os.Args[2:]); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	for {
 		err := run()
 		if errors.Is(err, errRestart) {
-			log.Print("Starte neu, um das Backup zu übernehmen")
+			log.Print("Starte neu")
 			continue
 		}
 		if err != nil {
@@ -74,7 +80,8 @@ func main() {
 	}
 }
 
-// errRestart makes main start the server again, after a restore was unpacked.
+// errRestart makes main start the server again, after a restore was unpacked or
+// to lock the vault.
 var errRestart = errors.New("restart")
 
 func run() error {
@@ -150,16 +157,19 @@ func run() error {
 		})
 	}
 
-	server := &web.Server{Engine: engine, Auth: manager, UI: webui.FS(), OnUnlock: onUnlock, OnSFTPChange: sftpServer.Sync, WebDAV: davServer,
+	server := &web.Server{Engine: engine, Auth: manager, UI: webui.FS(), OnUnlock: onUnlock, OnSFTPChange: func() error { sftpServer.Kick(); return sftpServer.Sync() }, WebDAV: davServer,
 		// A restore only happens before setup, so nothing has started yet that
 		// could outlive this run.
 		OnRestart: func() { restart.Store(true); cancel() },
+		// Starting over is the only way to be sure that nothing keeps the key.
+		OnLock: func() { restart.Store(true); cancel() },
 		// After a backup for a move the process ends; Docker brings it back
 		// locked.
-		OnMoved: cancel,
+		OnMoved:    cancel,
 		TrustProxy: os.Getenv("TRUST_PROXY") == "1", SetupCode: auth.Token(9),
 		Thumbs: &thumbs.Maker{Dir: filepath.Join(dataDir, "thumbs"), FFmpeg: thumbs.FindFFmpeg(), Vault: engine.Vault,
 			Open: func(ctx context.Context, n *store.Node) (thumbs.Source, error) { return engine.Open(ctx, n) }}}
+	engine.OnIdleLock = server.OnLock
 	if tgClient != nil {
 		server.Telegram = tgClient
 		server.Bots = tgClient
@@ -176,20 +186,74 @@ func run() error {
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}
-	httpServer.RegisterOnShutdown(server.CloseStreams)
+	stopped := make(chan struct{})
 	go func() {
+		defer close(stopped)
 		<-ctx.Done()
-		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		// Store what is open in the editor before the database closes.
+		server.CloseStreams()
+		grace := 10 * time.Second
+		if restart.Load() {
+			grace = 2 * time.Second
+		}
+		shutdown, cancel := context.WithTimeout(context.Background(), grace)
 		defer cancel()
-		httpServer.Shutdown(shutdown)
+		if httpServer.Shutdown(shutdown) != nil {
+			httpServer.Close() // downloads that take longer
+		}
 	}()
 	log.Printf("Web lauscht auf %s", httpServer.Addr)
 	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
+	<-stopped
+	engine.SetVault(nil)
 	if restart.Load() {
 		return errRestart
 	}
+	return nil
+}
+
+// readSecret takes a value from the environment or asks for it.
+func readSecret(name, prompt string) (string, error) {
+	if v := os.Getenv(name); v != "" {
+		return v, nil
+	}
+	fmt.Print(prompt)
+	line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+	if err != nil && line == "" {
+		return "", err
+	}
+	return strings.TrimRight(line, "\r\n"), nil
+}
+
+// resetLogin sets a new web password and turns two-factor login off, for
+// whoever lost one of them. It works while the server runs.
+func resetLogin(args []string) error {
+	fs := flag.NewFlagSet("reset-login", flag.ExitOnError)
+	dataDir := fs.String("data", env("DATA_DIR", "/data"), "Datenverzeichnis")
+	fs.Parse(args)
+	path := filepath.Join(*dataDir, "telex.db")
+	if _, err := os.Stat(path); err != nil {
+		return err
+	}
+	st, err := store.Open(path)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	password, err := readSecret("TELEX_PASSWORD", "Neues Web-Kennwort: ")
+	if err != nil {
+		return err
+	}
+	if len(password) < 8 {
+		return errors.New("Kennwort braucht mindestens 8 Zeichen")
+	}
+	username, err := auth.New(st).ResetLogin(password)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Neues Kennwort gesetzt für „%s“. Zwei-Faktor-Anmeldung ist aus, alle Geräte sind abgemeldet.\n", username)
 	return nil
 }
 
@@ -213,14 +277,9 @@ func restore(args []string) error {
 	head := make([]byte, 8)
 	io.ReadFull(f, head)
 	f.Seek(0, io.SeekStart)
-	passphrase := os.Getenv("TELEX_PASSPHRASE")
-	if passphrase == "" {
-		fmt.Print("Passphrase: ")
-		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
-		if err != nil {
-			return err
-		}
-		passphrase = strings.TrimRight(line, "\r\n")
+	passphrase, err := readSecret("TELEX_PASSPHRASE", "Passphrase: ")
+	if err != nil {
+		return err
 	}
 	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
 		return err
