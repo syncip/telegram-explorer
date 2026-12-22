@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,12 +18,11 @@ import (
 
 type flakyBackend struct {
 	*LocalBackend
-	fails int
+	fails atomic.Int32 // uploads and the index backup call Put in parallel
 }
 
 func (b *flakyBackend) Put(ctx context.Context, name, mime string, r io.Reader, size int64, p func(int64)) (int, error) {
-	if b.fails > 0 {
-		b.fails--
+	if b.fails.Add(-1) >= 0 {
 		return 0, errors.New("simulated network failure")
 	}
 	return b.LocalBackend.Put(ctx, name, mime, r, size, p)
@@ -249,7 +249,8 @@ func TestTamperedBlobIsRejected(t *testing.T) {
 func TestUploadResumesAfterFailure(t *testing.T) {
 	dir := t.TempDir()
 	local, _ := NewLocalBackend(dir)
-	flaky := &flakyBackend{LocalBackend: local, fails: 2}
+	flaky := &flakyBackend{LocalBackend: local}
+	flaky.fails.Store(2)
 	e := setup(t, flaky)
 	data := make([]byte, 9*PartSize)
 	rand.Read(data)
