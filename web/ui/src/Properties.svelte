@@ -4,7 +4,15 @@
 
   let { node, onclose, onchange } = $props()
 
+  // The tree may still hold an older state of the folder, so ask for the policy.
   let policy = $state(node.policy)
+  let saved = node.policy
+  $effect(() => {
+    if (!node.isDir) return
+    api(`/nodes/${node.id}`)
+      .then((info) => (policy = saved = info.node.policy))
+      .catch(() => {})
+  })
   let result = $state('')
   let busy = $state(false)
 
@@ -34,8 +42,15 @@
   }
 
   async function savePolicy() {
-    await api(`/nodes/${node.id}`, { method: 'PATCH', body: { policy: Number(policy) } })
-    onchange()
+    try {
+      await api(`/nodes/${node.id}`, { method: 'PATCH', body: { policy: Number(policy) } })
+      saved = policy
+      result = 'Gespeichert.'
+      onchange()
+    } catch (err) {
+      policy = saved
+      result = err.message
+    }
   }
 
   async function verify(deep) {
@@ -53,7 +68,7 @@
 
 <Dialog title="Eigenschaften" {onclose}>
   <dl>
-    <dt>Name</dt><dd>{node.name}</dd>
+    <dt>Name</dt><dd>{node.name || 'Dieser Speicher'}</dd>
     <dt>Typ</dt><dd>{typeLabel(node)}</dd>
     {#if node.isDir}
       <dt>Inhalt</dt><dd>{node.fileCount ?? 0} Dateien, {formatSize(node.size)}</dd>
@@ -77,6 +92,7 @@
         <option value={2}>Nicht verschlüsseln</option>
       </select>
     </label>
+    {#if result}<p role="status">{result}</p>{/if}
   {:else}
     <div class="checks">
       <button class="secondary" disabled={busy} title="Prüft ohne Download, ob die Datei noch bei Telegram liegt" onclick={() => verify(false)}>Datei prüfen</button>
@@ -89,7 +105,7 @@
         {#each versions as v (v.id)}
           <li>
             <span>{formatDate(v.mtime)}, {formatSize(v.size)}</span>
-            <a href={`/api/nodes/${v.id}/content`} download={v.name}>Laden</a>
+            <a class="button secondary" href={`/api/nodes/${v.id}/content`} download={v.name}>Laden</a>
             <button class="secondary" disabled={busy} onclick={() => restoreVersion(v)}>Wiederherstellen</button>
           </li>
         {/each}
@@ -108,20 +124,21 @@
   dl {
     display: grid;
     grid-template-columns: 90px 1fr;
-    gap: 6px 12px;
-    margin: 0 0 16px;
+    gap: 9px 14px;
+    margin: 0 0 20px;
   }
   dt {
     color: var(--muted);
   }
   dd {
     margin: 0;
+    font-weight: 500;
     overflow-wrap: anywhere;
   }
   h3 {
-    margin: 18px 0 6px;
-    font-size: 14px;
-    font-weight: 600;
+    margin: 22px 0 8px;
+    font-size: 15px;
+    font-weight: 650;
   }
   ul {
     list-style: none;
@@ -133,21 +150,32 @@
   li {
     display: flex;
     align-items: center;
-    gap: 12px;
-    padding: 4px 0;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 0;
+    border-top: 1px solid var(--line);
   }
   li span {
-    flex: 1;
+    flex: 1 0 150px;
     min-width: 0;
   }
+  li :is(a, button):is(.secondary) {
+    height: 34px;
+    padding: 0 12px;
+  }
   .hash {
-    font: 12px Consolas, monospace;
+    font: 12px/1.6 Consolas, monospace;
   }
   label {
     display: grid;
-    gap: 4px;
+    gap: 6px;
+    font-weight: 600;
+  }
+  select {
+    font-weight: 400;
   }
   p {
-    margin: 10px 0 0;
+    margin: 12px 0 0;
+    color: var(--muted);
   }
 </style>

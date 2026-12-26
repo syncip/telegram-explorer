@@ -38,14 +38,15 @@
 <style>
   fieldset {
     display: grid;
-    gap: 4px;
+    gap: 6px;
     min-width: 0;
-    margin: 0 0 12px;
+    margin: 0 0 16px;
     padding: 0;
     border: 0;
   }
   legend {
-    padding: 0 0 4px;
+    padding: 0 0 6px;
+    font-weight: 600;
   }
   .duration {
     display: flex;

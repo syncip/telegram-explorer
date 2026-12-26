@@ -39,7 +39,9 @@ export async function copyText(text) {
   if (navigator.clipboard) return navigator.clipboard.writeText(text)
   const area = document.createElement('textarea')
   area.value = text
-  document.body.append(area)
+  // While a dialog is open everything outside of it is inert and cannot be selected.
+  const dialogs = document.querySelectorAll('dialog[open]')
+  ;(dialogs[dialogs.length - 1] ?? document.body).append(area)
   area.select()
   const ok = document.execCommand('copy')
   area.remove()
@@ -105,3 +107,7 @@ export const EDIT_LIMIT = 5 << 20
 export function editable(node) {
   return !node.isDir && (EDITABLE.test(node.name) || /^\.env(\.|$)|^dockerfile$|^makefile$|^readme$/i.test(node.name))
 }
+
+// Names sort as people expect: umlauts next to their vowel, "Teil 2" before "Teil 10".
+const collator = new Intl.Collator('de', { numeric: true, sensitivity: 'base' })
+export const compareNames = (a, b) => collator.compare(a, b)

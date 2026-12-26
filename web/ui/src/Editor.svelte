@@ -185,6 +185,12 @@
     onclose()
   }
 
+  // Pressing Escape twice closes the dialog past oncancel. While the editor still
+  // waits for the server or for an answer, it has to stay on screen.
+  function forcedClose(e) {
+    if (e.target === dialog && dialog?.isConnected) dialog.showModal()
+  }
+
   function toggleWrap() {
     wrap = !wrap
     editor?.setWrap(wrap)
@@ -228,11 +234,11 @@
     {/if}
     {#if isMarkdown}
       <button class="tool" class:on={preview} aria-pressed={preview} onclick={togglePreview} title="Markdown-Vorschau">
-        <Icon name="info" /><span>Vorschau</span>
+        <Icon name="eye" /><span>Vorschau</span>
       </button>
     {/if}
     <button class="tool" class:on={wrap} aria-pressed={wrap} onclick={toggleWrap} title="Lange Zeilen umbrechen">
-      <Icon name="list" /><span>Umbruch</span>
+      <Icon name="wrap" /><span>Umbruch</span>
     </button>
   </header>
   {#if error || status.problem}<p class="err" role="alert">{error || status.problem}</p>{/if}
@@ -251,7 +257,7 @@
   <!-- The app asks for its larger type with ?font=. -->
   <div class="editor standalone" style:--editor-font={fontParam ? `${fontParam}px` : null}>{@render body()}</div>
 {:else}
-  <dialog bind:this={dialog} class="editor" aria-label={`${node.name} bearbeiten`} oncancel={(e) => { e.preventDefault(); close() }}>
+  <dialog bind:this={dialog} class="editor" aria-label={`${node.name} bearbeiten`} oncancel={(e) => { e.preventDefault(); close() }} onclose={forcedClose}>
     {@render body()}
   </dialog>
 {/if}
@@ -322,14 +328,15 @@
     width: 8px;
     height: 8px;
     border-radius: 50%;
-    background: #2f9e44;
+    background: #2f9e62;
   }
   header {
     display: flex;
     align-items: center;
-    gap: 6px;
-    padding: 6px 10px;
-    border-bottom: 1px solid var(--line);
+    gap: 8px;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--line-strong);
+    background: var(--surface);
     flex: none;
   }
   .title {
@@ -358,34 +365,23 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    height: 34px;
-    padding: 0 10px;
-    border: 1px solid transparent;
-    border-radius: 4px;
-    background: none;
+    height: var(--control);
+    padding: 0 14px;
+    border: 1px solid var(--control-line);
+    border-radius: var(--radius);
+    background: var(--surface);
     color: var(--text);
+    font-weight: 600;
     cursor: pointer;
   }
   .tool:hover {
-    background: var(--hover);
+    border-color: var(--accent);
+    background: var(--accent-soft);
   }
   .tool.on {
-    background: var(--selected);
-    border-color: var(--selected-line);
-  }
-  .icon {
-    display: grid;
-    place-items: center;
-    width: 36px;
-    height: 36px;
-    border: 0;
-    border-radius: 4px;
-    background: none;
-    color: var(--text);
-    cursor: pointer;
-  }
-  .icon:hover {
-    background: var(--hover);
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
   }
   .err {
     margin: 0;
@@ -509,8 +505,9 @@
   .actions {
     display: flex;
     flex-wrap: wrap;
+    justify-content: flex-end;
     gap: 8px;
-    margin-top: 16px;
+    margin-top: 20px;
   }
   @media (max-width: 700px) {
     .tool span {

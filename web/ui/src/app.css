@@ -1,72 +1,103 @@
 :root {
+  --control: 38px;
+  --radius-s: 6px;
+  --radius: 9px;
+  --radius-l: 14px;
   color-scheme: light;
-  --bg: #f3f3f3;
+  --bg: #e9edf3;
   --surface: #ffffff;
-  --surface-2: #f9f9f9;
-  --text: #1b1b1b;
-  --muted: #5f5f5f;
-  --line: #e0e0e0;
-  --line-strong: #c8c8c8;
-  --hover: rgb(0 0 0 / 0.045);
-  --selected: #dcebfa;
-  --selected-line: #99c9ef;
-  --accent: #0067c0;
+  --surface-2: #f5f7fa;
+  --field: #ffffff;
+  --text: #16202c;
+  --muted: #556273;
+  --line: #dbe1e9;
+  --line-strong: #c3ccd8;
+  --control-line: #8492a4;
+  --hover: rgb(22 50 92 / 0.07);
+  --selected: #dbeafd;
+  --selected-line: #7db2f0;
+  --accent: #0b63ce;
+  --accent-hover: #084fa8;
+  --accent-soft: #e4effc;
   --on-accent: #ffffff;
-  --danger: #c42b1c;
+  --danger: #c22f24;
+  --danger-hover: #9f221a;
+  --on-danger: #ffffff;
   --warning: #e8a400;
-  --warning-text: #8a5a00;
+  --warning-text: #805300;
+  --success-text: #1c7044;
   --file-paper: #ffffff;
-  --file-edge: #c4c9d1;
-  --shadow: 0 2px 8px rgb(0 0 0 / 0.14);
-  --shadow-lg: 0 10px 32px rgb(0 0 0 / 0.2);
+  --file-edge: #b4bdc9;
+  --ring: rgb(11 99 206 / 0.28);
+  --shadow-sm: 0 1px 2px rgb(20 35 60 / 0.12);
+  --shadow: 0 6px 20px rgb(20 35 60 / 0.16);
+  --shadow-lg: 0 18px 48px rgb(20 35 60 / 0.24);
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']) {
     color-scheme: dark;
-    --bg: #202020;
-    --surface: #2b2b2b;
-    --surface-2: #272727;
-    --text: #f3f3f3;
-    --muted: #b0b0b0;
-    --line: #3b3b3b;
-    --line-strong: #505050;
-    --hover: rgb(255 255 255 / 0.06);
-    --selected: #0f3f66;
-    --selected-line: #2a6ea3;
-    --accent: #60cdff;
-    --on-accent: #00243a;
-    --danger: #ff7a6b;
+    --bg: #0e1217;
+    --surface: #1a2028;
+    --surface-2: #212933;
+    --field: #11161c;
+    --text: #edf1f6;
+    --muted: #a5b1c0;
+    --line: #2f3945;
+    --line-strong: #465361;
+    --control-line: #708093;
+    --hover: rgb(170 205 255 / 0.1);
+    --selected: #17395f;
+    --selected-line: #3f7fc4;
+    --accent: #62aeff;
+    --accent-hover: #8bc3ff;
+    --accent-soft: #18314d;
+    --on-accent: #06203d;
+    --danger: #ff8478;
+    --danger-hover: #ffa79e;
+    --on-danger: #3b0905;
     --warning: #f5c04a;
     --warning-text: #f5c04a;
-    --file-paper: #3f3f3f;
-    --file-edge: #646464;
-    --shadow: 0 2px 8px rgb(0 0 0 / 0.5);
-    --shadow-lg: 0 10px 32px rgb(0 0 0 / 0.6);
+    --success-text: #6fd39b;
+    --file-paper: #38434f;
+    --file-edge: #6d7a89;
+    --ring: rgb(98 174 255 / 0.38);
+    --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.4);
+    --shadow: 0 6px 20px rgb(0 0 0 / 0.5);
+    --shadow-lg: 0 18px 48px rgb(0 0 0 / 0.6);
   }
 }
 
 :root[data-theme='dark'] {
   color-scheme: dark;
-  --bg: #202020;
-  --surface: #2b2b2b;
-  --surface-2: #272727;
-  --text: #f3f3f3;
-  --muted: #b0b0b0;
-  --line: #3b3b3b;
-  --line-strong: #505050;
-  --hover: rgb(255 255 255 / 0.06);
-  --selected: #0f3f66;
-  --selected-line: #2a6ea3;
-  --accent: #60cdff;
-  --on-accent: #00243a;
-  --danger: #ff7a6b;
+  --bg: #0e1217;
+  --surface: #1a2028;
+  --surface-2: #212933;
+  --field: #11161c;
+  --text: #edf1f6;
+  --muted: #a5b1c0;
+  --line: #2f3945;
+  --line-strong: #465361;
+  --control-line: #708093;
+  --hover: rgb(170 205 255 / 0.1);
+  --selected: #17395f;
+  --selected-line: #3f7fc4;
+  --accent: #62aeff;
+  --accent-hover: #8bc3ff;
+  --accent-soft: #18314d;
+  --on-accent: #06203d;
+  --danger: #ff8478;
+  --danger-hover: #ffa79e;
+  --on-danger: #3b0905;
   --warning: #f5c04a;
   --warning-text: #f5c04a;
-  --file-paper: #3f3f3f;
-  --file-edge: #646464;
-  --shadow: 0 2px 8px rgb(0 0 0 / 0.5);
-  --shadow-lg: 0 10px 32px rgb(0 0 0 / 0.6);
+  --success-text: #6fd39b;
+  --file-paper: #38434f;
+  --file-edge: #6d7a89;
+  --ring: rgb(98 174 255 / 0.38);
+  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.4);
+  --shadow: 0 6px 20px rgb(0 0 0 / 0.5);
+  --shadow-lg: 0 18px 48px rgb(0 0 0 / 0.6);
 }
 
 * {
@@ -82,83 +113,184 @@ body {
 body {
   background: var(--bg);
   color: var(--text);
-  font: 14px/1.4 'Segoe UI Variable Text', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  font: 14px/1.45 'Segoe UI Variable Text', 'Segoe UI', system-ui, -apple-system, sans-serif;
 }
 
 button,
 input,
-select {
+select,
+textarea {
   font: inherit;
   color: inherit;
 }
 
+/* Fields: a clear edge on every background, and a ring when they are active. */
 input[type='text'],
 input[type='password'],
 input[type='tel'],
 input[type='number'],
 input[type='search'],
+input[type='file'],
 input:not([type]),
-select {
-  height: 32px;
-  padding: 0 10px;
-  border: 1px solid var(--line-strong);
-  border-bottom-color: var(--muted);
-  border-radius: 4px;
-  background: var(--surface);
+select,
+textarea {
+  height: var(--control);
+  padding: 0 12px;
+  border: 1px solid var(--control-line);
+  border-radius: var(--radius);
+  background-color: var(--field);
   max-width: 100%;
+  transition:
+    border-color 0.12s,
+    box-shadow 0.12s;
 }
 
-input:focus-visible,
-select:focus-visible {
+textarea {
+  height: auto;
+  padding: 9px 12px;
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+input:hover:not(:disabled, :focus),
+select:hover:not(:disabled, :focus),
+textarea:hover:not(:disabled, :focus) {
+  border-color: var(--text);
+}
+
+input:not([type='checkbox'], [type='radio']):focus,
+select:focus,
+textarea:focus {
   outline: none;
-  border-bottom: 2px solid var(--accent);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--ring);
+}
+
+input[readonly] {
+  background-color: var(--surface-2);
+}
+
+select {
+  appearance: none;
+  padding-right: 34px;
+  background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(-45deg, transparent 50%, var(--muted) 50%);
+  background-position:
+    right 17px center,
+    right 12px center;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+input[type='file'] {
+  padding: 4px;
+}
+
+input[type='file']::file-selector-button {
+  height: 100%;
+  margin-right: 10px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--radius-s);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+input[type='checkbox'],
+input[type='radio'] {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  flex: none;
+  accent-color: var(--accent);
+  cursor: pointer;
 }
 
 button:focus-visible,
-a:focus-visible {
+a:focus-visible,
+input[type='checkbox']:focus-visible {
   outline: 2px solid var(--accent);
-  outline-offset: 1px;
+  outline-offset: 2px;
+}
+
+button.primary,
+button.secondary,
+button.destructive,
+a.button.secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: var(--control);
+  padding: 0 16px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+  font-weight: 600;
+  white-space: nowrap;
+  text-decoration: none;
+  cursor: pointer;
+  transition:
+    background-color 0.12s,
+    border-color 0.12s;
 }
 
 button.primary {
   background: var(--accent);
   color: var(--on-accent);
-  border: 0;
-  border-radius: 4px;
-  padding: 0 16px;
-  height: 32px;
-  font-weight: 600;
-  cursor: pointer;
 }
 
-button.primary:disabled {
-  opacity: 0.6;
-  cursor: default;
+button.primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+button.destructive {
+  background: var(--danger);
+  color: var(--on-danger);
+}
+
+button.destructive:hover:not(:disabled) {
+  background: var(--danger-hover);
 }
 
 button.secondary,
 a.button.secondary {
   background: var(--surface);
-  border: 1px solid var(--line-strong);
-  border-radius: 4px;
-  padding: 0 14px;
-  height: 32px;
-  cursor: pointer;
+  border-color: var(--control-line);
+  color: var(--text);
 }
 
-button.secondary:hover,
+button.secondary:hover:not(:disabled),
 a.button.secondary:hover {
-  background: var(--hover);
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+button.primary:disabled,
+button.secondary:disabled,
+button.destructive:disabled {
+  opacity: 0.5;
+  box-shadow: none;
+  cursor: default;
 }
 
 button.icon {
   display: inline-grid;
   place-items: center;
-  width: 32px;
-  height: 32px;
+  width: 36px;
+  height: 36px;
+  padding: 0;
   border: 0;
   background: none;
-  border-radius: 4px;
+  border-radius: var(--radius);
   cursor: pointer;
   flex: none;
 }
@@ -172,9 +304,47 @@ button.icon:disabled {
   cursor: default;
 }
 
+progress {
+  appearance: none;
+  height: 6px;
+  border: 0;
+  border-radius: 99px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+progress::-webkit-progress-bar {
+  background: var(--line);
+}
+
+progress::-webkit-progress-value {
+  border-radius: 99px;
+  background: var(--accent);
+}
+
+progress::-moz-progress-bar {
+  background: var(--accent);
+}
+
+/* Without a value the end is unknown, so the bar pulses instead. */
+progress:indeterminate {
+  background: var(--accent);
+  animation: wait 1.2s ease-in-out infinite;
+}
+
+progress:indeterminate::-webkit-progress-bar {
+  background: var(--accent);
+}
+
+@keyframes wait {
+  50% {
+    opacity: 0.35;
+  }
+}
+
 ::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
+  width: 12px;
+  height: 12px;
 }
 
 ::-webkit-scrollbar-thumb {
@@ -184,29 +354,22 @@ button.icon:disabled {
   border-radius: 8px;
 }
 
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
 /* Phones and tablets: 16px text (no zoom on focus), finger-sized controls. */
 @media (pointer: coarse) {
+  :root {
+    --control: 46px;
+  }
   body {
     font-size: 16px;
-  }
-  input[type='text'],
-  input[type='password'],
-  input[type='tel'],
-  input[type='number'],
-  input[type='search'],
-  input:not([type]),
-  select {
-    height: 46px;
-  }
-  button.primary,
-  button.secondary,
-  a.button.secondary {
-    height: 46px;
-    padding: 0 18px;
-  }
-  a.button.secondary {
-    display: inline-flex;
-    align-items: center;
   }
   button.icon {
     width: 44px;
@@ -218,4 +381,3 @@ button.icon:disabled {
     height: 22px;
   }
 }
-

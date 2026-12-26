@@ -16,15 +16,17 @@ var sharePage = template.Must(template.New("share").Parse(`<!doctype html>
 <html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Freigabe</title>
 <style>
-:root{color-scheme:light dark;--bg:#f3f3f3;--card:#fff;--text:#1b1b1b;--muted:#616161;--line:#d9d9d9;--accent:#0067c0}
-@media (prefers-color-scheme:dark){:root{--bg:#202020;--card:#2b2b2b;--text:#f3f3f3;--muted:#a9a9a9;--line:#3d3d3d;--accent:#60cdff}}
-body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--text);font:15px "Segoe UI",system-ui,sans-serif;padding:16px;box-sizing:border-box}
-main{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:28px;width:min(420px,100%);box-sizing:border-box}
-h1{font-size:18px;font-weight:600;margin:0 0 6px;overflow-wrap:anywhere}p{color:var(--muted);margin:0 0 20px}
-input{width:100%;box-sizing:border-box;padding:8px 10px;margin-bottom:12px;border:1px solid var(--line);border-radius:4px;background:transparent;color:inherit;font:inherit}
-a.btn,button{display:block;width:100%;box-sizing:border-box;text-align:center;background:var(--accent);color:#fff;border:0;border-radius:4px;padding:9px;font:inherit;font-weight:600;cursor:pointer;text-decoration:none}
-@media (prefers-color-scheme:dark){a.btn,button{color:#00243a}}
-.err{color:#c42b1c}
+:root{color-scheme:light dark;--bg:#e9edf3;--card:#fff;--field:#fff;--text:#16202c;--muted:#556273;--line:#c3ccd8;--edge:#8492a4;--accent:#0b63ce;--hover:#084fa8;--on:#fff;--ring:rgb(11 99 206/.28);--err:#c22f24}
+@media (prefers-color-scheme:dark){:root{--bg:#0e1217;--card:#1a2028;--field:#11161c;--text:#edf1f6;--muted:#a5b1c0;--line:#465361;--edge:#708093;--accent:#62aeff;--hover:#8bc3ff;--on:#06203d;--ring:rgb(98 174 255/.38);--err:#ff8478}}
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--text);font:16px/1.45 "Segoe UI",system-ui,sans-serif;padding:16px;box-sizing:border-box}
+main{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:30px;width:min(440px,100%);box-sizing:border-box;box-shadow:0 18px 48px rgb(20 35 60/.2)}
+h1{font-size:21px;font-weight:700;margin:0 0 6px;overflow-wrap:anywhere}p{color:var(--muted);margin:0 0 22px}
+input{width:100%;height:46px;box-sizing:border-box;padding:0 14px;margin-bottom:12px;border:1px solid var(--edge);border-radius:9px;background:var(--field);color:inherit;font:inherit}
+input:focus{outline:0;border-color:var(--accent);box-shadow:0 0 0 3px var(--ring)}
+a.btn,button{display:block;width:100%;box-sizing:border-box;text-align:center;background:var(--accent);color:var(--on);border:0;border-radius:9px;padding:12px;font:inherit;font-weight:600;cursor:pointer;text-decoration:none}
+a.btn:hover,button:hover{background:var(--hover)}
+a.btn:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.err{color:var(--err)}
 </style></head><body><main>
 {{if .Gone}}<h1>Nicht verfügbar</h1><p>Diese Freigabe existiert nicht oder ist abgelaufen.</p>
 {{else if .Locked}}<h1>{{.Name}}</h1><p>Der Speicher ist gerade gesperrt. Bitte später erneut versuchen.</p>

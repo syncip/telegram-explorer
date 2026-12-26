@@ -3,7 +3,7 @@
   import Icon from './Icon.svelte'
   import ShareEdit from './ShareEdit.svelte'
 
-  let { onerror } = $props()
+  let { version, onerror } = $props()
   let shares = $state(null)
   let editing = $state(null)
 
@@ -27,8 +27,20 @@
   const expired = (s) => (s.expiresAt && s.expiresAt * 1000 < Date.now()) || (s.maxDownloads && s.downloads >= s.maxDownloads)
 
   $effect(() => {
+    version
     load()
   })
+
+  let copied = $state('')
+  async function copy(token) {
+    try {
+      await copyText(link(token))
+      copied = token
+      setTimeout(() => (copied = ''), 1500)
+    } catch (err) {
+      onerror(err.message)
+    }
+  }
 
   const link = (token) => `${location.origin}/s/${token}`
 </script>
@@ -43,12 +55,12 @@
         {#each shares as share (share.token)}
           <tr>
             <td class="n">{share.name}</td>
-            <td>{share.trashed ? 'Datei im Papierkorb' : expired(share) ? 'Abgelaufen' : 'Aktiv'}</td>
+            <td><span class="state" class:off={share.trashed || expired(share)}>{share.trashed ? 'Datei im Papierkorb' : expired(share) ? 'Abgelaufen' : 'Aktiv'}</span></td>
             <td>{share.expiresAt ? formatDate(share.expiresAt) : 'Nie'}</td>
             <td>{share.downloads}{share.maxDownloads ? ` / ${share.maxDownloads}` : ''}</td>
             <td>{share.hasPassword ? 'Ja' : 'Nein'}</td>
             <td class="a">
-              <button class="icon" title="Link kopieren" aria-label="Link kopieren" onclick={() => copyText(link(share.token)).catch((err) => onerror(err.message))}><Icon name="copy" size={15} /></button>
+              <button class="icon" title="Link kopieren" aria-label="Link kopieren" onclick={() => copy(share.token)}><Icon name={copied === share.token ? 'check' : 'copy'} size={17} /></button>
               {#if !share.trashed}<button class="secondary end" onclick={() => (editing = share)}>Bearbeiten</button>{/if}
               <button class="secondary end" onclick={() => remove(share.token)}>Freigabe beenden</button>
             </td>
@@ -78,39 +90,70 @@
   }
   table {
     width: 100%;
-    border-collapse: collapse;
-    white-space: nowrap;
+    border-collapse: separate;
+    border-spacing: 0;
   }
   th {
+    height: 38px;
+    padding: 0 12px;
+    background: var(--surface-2);
+    border-bottom: 1px solid var(--line-strong);
     text-align: left;
-    font-weight: 400;
+    font-size: 13px;
+    font-weight: 600;
     color: var(--muted);
-    border-bottom: 1px solid var(--line);
-    padding: 6px 10px;
   }
-  td {
-    padding: 2px 10px;
-    height: 36px;
+  th:first-child,
+  td:first-child {
+    padding-left: 18px;
   }
   tbody tr:hover {
     background: var(--hover);
+  }
+  table {
+    white-space: nowrap;
+  }
+  td {
+    height: 50px;
+    padding: 0 12px;
+    border-bottom: 1px solid var(--line);
   }
   .n {
     max-width: 320px;
     overflow: hidden;
     text-overflow: ellipsis;
+    font-weight: 600;
+  }
+  .state {
+    display: inline-block;
+    padding: 1px 10px;
+    border-radius: 99px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+  .state.off {
+    background: var(--hover);
+    color: var(--muted);
   }
   .a {
     text-align: right;
-    white-space: nowrap;
+  }
+  .a > * {
+    vertical-align: middle;
   }
   .end {
-    height: 28px;
-    padding: 0 10px;
+    height: 34px;
+    padding: 0 12px;
+    margin-left: 4px;
   }
   @media (pointer: coarse) {
     td {
-      height: 52px;
+      height: 58px;
+    }
+    .end {
+      height: 44px;
     }
   }
 </style>

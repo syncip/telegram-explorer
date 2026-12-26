@@ -1,6 +1,7 @@
 <script>
   import { formatSize, kindOf } from './api.js'
   import Dialog from './Dialog.svelte'
+  import Icon from './Icon.svelte'
 
   let { node, onclose, ondownload } = $props()
 
@@ -11,13 +12,20 @@
   const textual = $derived(node.mime.startsWith('text/plain') || ['code', 'doc'].includes(kind) && /\.(txt|md|csv|log|json|ya?ml|go|js|ts|py|sh|ps1|sql|xml|css|c|cpp|h|cs|java|rs)$/i.test(node.name))
 
   let text = $state(null)
+  let error = $state('')
 
   $effect(() => {
     if (!textual) return
+    if (!node.size) {
+      text = '' // an empty file has no range to ask for
+      return
+    }
     fetch(`/api/nodes/${node.id}/content`, { headers: { Range: `bytes=0-${TEXT_LIMIT - 1}` } })
-      .then((r) => r.text())
-      .then((t) => (text = t))
-      .catch((e) => (text = String(e)))
+      .then(async (r) => {
+        if (!r.ok) throw new Error((await r.json().catch(() => null))?.error ?? `Fehler ${r.status}`)
+        text = await r.text()
+      })
+      .catch((e) => (error = e.message))
   })
 </script>
 
@@ -31,7 +39,9 @@
     {:else if previewable}
       <audio src={url} controls autoplay></audio>
     {:else if textual}
-      {#if text === null}
+      {#if error}
+        <p class="err" role="alert">{error}</p>
+      {:else if text === null}
         <p>Wird geladen</p>
       {:else}
         <pre>{text}</pre>
@@ -43,7 +53,7 @@
   </div>
   <div class="foot">
     <span>{formatSize(node.size)}</span>
-    <button class="primary" onclick={ondownload}>Herunterladen</button>
+    <button class="primary" onclick={ondownload}><Icon name="download" size={17} />Herunterladen</button>
   </div>
 </Dialog>
 
@@ -58,6 +68,10 @@
     max-width: 100%;
     max-height: 68vh;
     display: block;
+    border-radius: var(--radius);
+  }
+  .err {
+    color: var(--danger);
   }
   audio {
     width: 100%;
@@ -70,7 +84,7 @@
     padding: 12px;
     background: var(--surface-2);
     border: 1px solid var(--line);
-    border-radius: 4px;
+    border-radius: var(--radius);
     font: 13px/1.5 Consolas, 'Cascadia Mono', monospace;
     white-space: pre-wrap;
     overflow-wrap: anywhere;

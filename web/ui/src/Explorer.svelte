@@ -1,5 +1,6 @@
 <script>
-  import { api, editable, EDIT_LIMIT, formatDate, formatSize, kindOf, post, ROOT, stateLabel, typeLabel } from './api.js'
+  import { untrack } from 'svelte'
+  import { api, compareNames, editable, EDIT_LIMIT, formatDate, formatSize, kindOf, post, ROOT, stateLabel, typeLabel } from './api.js'
   import { addDropped, addFolderInput, cancel as cancelUpload, enqueue, resume, retry as retryUpload, syncJobs, uploads } from './uploads.svelte.js'
   import Dialog from './Dialog.svelte'
   import FileIcon from './FileIcon.svelte'
@@ -33,7 +34,7 @@
     { key: 'sha256', label: 'SHA-256', width: 470, mono: true, value: (n) => n.sha256 ?? '', text: (n) => n.sha256 ?? '' },
   ]
   const DEFAULT_COLUMNS = ['mtime', 'type', 'size', 'enc', 'state']
-  const NAME_WIDTH = 260
+  const NAME_WIDTH = 220
 
   function readColumns() {
     try {
@@ -42,6 +43,8 @@
     } catch {}
     return { visible: DEFAULT_COLUMNS, widths: {} }
   }
+
+  const columnLabel = (col) => (col.key === 'mtime' && mode === 'trash' ? 'Gelöscht am' : col.label)
 
   let columnPrefs = $state(readColumns())
   let windowWidth = $state(innerWidth)
@@ -80,15 +83,8 @@
   }
 
   function showColumnMenu(e) {
-    e.preventDefault()
-    e.stopPropagation()
-    const height = COLUMNS.length * 32 + 12
-    menu = {
-      x: Math.min(e.clientX, innerWidth - 258),
-      y: Math.min(e.clientY, innerHeight - height - 8),
-      keep: true,
-      entries: COLUMNS.map((c) => ({ label: c.label, checked: () => columnPrefs.visible.includes(c.key), action: () => toggleColumn(c.key) })),
-    }
+    const entries = COLUMNS.map((c) => ({ label: columnLabel(c), checked: () => columnPrefs.visible.includes(c.key), action: () => toggleColumn(c.key) }))
+    openMenu(e, entries, { title: 'Spalten', keep: true, id: 'columns' })
   }
 
   let mode = $state('files') // files | search | trash | shares | logs
@@ -109,11 +105,13 @@
   let treeVersion = $state(0)
   let menu = $state(null)
   let modal = $state(null)
+  let conflict = $state(null) // apart from modal, an upload waits for the answer
   let editing = $state(null) // the file open in the text editor
+  let editor = $state()
   let error = $state('')
   let dragging = $state(false)
   let navOpen = $state(false)
-  let uploadMenu = $state(false)
+  let loaded = $state(false)
   let jobs = $state([])
   let fileInput = $state()
   let resumeInput = $state()
@@ -136,11 +134,12 @@
   }
 
   const sorted = $derived.by(() => {
-    const value = COLUMNS.find((c) => c.key === sort.key)?.value ?? ((n) => n.name.toLocaleLowerCase('de'))
+    const value = COLUMNS.find((c) => c.key === sort.key)?.value ?? ((n) => n.name)
     return [...items].sort((a, b) => {
       if (a.isDir !== b.isDir) return a.isDir ? -1 : 1
       const [x, y] = [value(a), value(b)]
-      return (x < y ? -1 : x > y ? 1 : 0) * sort.dir
+      const order = typeof x === 'string' && typeof y === 'string' ? compareNames(x, y) : x < y ? -1 : x > y ? 1 : 0
+      return order * sort.dir || compareNames(a.name, b.name)
     })
   })
 
@@ -170,15 +169,18 @@
     }
   }
 
-  // Only the newest load counts, an older answer may arrive after it.
+  // Only the newest load counts, an older answer may arrive after it. Loads also
+  // run in the background, so they leave messages of the user's own actions alone.
   let loads = 0
+  let searchTimer
+  let loadFailed = false
   async function load() {
     const run = ++loads
-    await guard(async () => {
-      if (mode === 'trash') {
-        items = await api('/trash')
-      } else if (mode === 'search') {
-        items = await api('/search?q=' + encodeURIComponent(query))
+    try {
+      if (mode === 'trash' || mode === 'search') {
+        const list = await api(mode === 'trash' ? '/trash' : '/search?q=' + encodeURIComponent(query))
+        if (run !== loads) return
+        items = list
       } else if (mode === 'files') {
         const [info, list, open] = await Promise.all([api(`/nodes/${currentId}`), api(`/nodes/${currentId}/children`), api(`/nodes/${currentId}/uploads`)])
         if (run !== loads) return
@@ -188,25 +190,57 @@
         encrypt = info.encryptDefault
         if (currentId === ROOT) rootNode = info.node
       }
-    })
+      if (loadFailed) error = ''
+      loadFailed = false
+    } catch (err) {
+      if (run !== loads) return
+      // The folder is gone, so what it held must not stay on screen.
+      if (err.status === 404) items = unfinished = []
+      error = err.message
+      loadFailed = true
+    }
+    loaded = true
     const alive = new Set(items.map((n) => n.id))
     selected = new Set([...selected].filter((id) => alive.has(id)))
   }
 
+  // The tree needs its root even when the page opens on the shares or the log.
+  async function loadRoot() {
+    try {
+      rootNode = (await api(`/nodes/${ROOT}`)).node
+    } catch {}
+  }
+
+  function leaveView() {
+    clearTimeout(searchTimer)
+    query = ''
+    error = ''
+    selected = new Set()
+    anchor = null
+    navOpen = false
+  }
+
   function go(id, remember = true) {
-    if (remember && (mode !== 'files' || id !== currentId)) {
+    if (remember && id !== currentId) {
       back = [...back, currentId]
       forward = []
     }
+    // Entries of another view must not show up as the content of this folder.
+    if (mode !== 'files') {
+      items = []
+      loaded = false
+    }
     currentId = id
     mode = 'files'
-    query = ''
-    selected = new Set()
-    navOpen = false
+    leaveView()
     load()
   }
 
   function goBack() {
+    if (mode !== 'files') {
+      go(currentId, false)
+      return
+    }
     const id = back.at(-1)
     back = back.slice(0, -1)
     forward = [...forward, currentId]
@@ -242,14 +276,26 @@
     fileInput.accept = ''
   }
 
+  function answerConflict(choice) {
+    conflict?.resolve(choice)
+    conflict = null
+  }
+
   function handleBack() {
+    if (conflict) {
+      answerConflict('skip')
+      return true
+    }
+    if (editing) {
+      editor?.close()
+      return true
+    }
     if (modal) {
       if (!modal.busy) modal = null
       return true
     }
-    if (menu || uploadMenu) {
+    if (menu) {
       menu = null
-      uploadMenu = false
       return true
     }
     if (navOpen) {
@@ -282,28 +328,33 @@
 
   function setMode(next) {
     mode = next
-    selected = new Set()
-    navOpen = false
+    items = []
+    unfinished = []
+    loaded = false
+    leaveView()
     load()
   }
 
-  let searchTimer
   function onSearch() {
     clearTimeout(searchTimer)
     searchTimer = setTimeout(() => {
       if (query.trim()) {
-        mode = 'search'
+        if (mode !== 'search') {
+          mode = 'search'
+          items = []
+          loaded = false
+        }
         selected = new Set()
         load()
       } else if (mode === 'search') {
-        mode = 'files'
-        load()
+        go(currentId, false)
       }
     }, 200)
   }
 
   function refreshAll() {
     treeVersion++
+    loadRoot()
     return load()
   }
 
@@ -326,8 +377,8 @@
       open(node)
       return
     }
-    if (e.shiftKey && anchor !== null) {
-      const from = sorted.findIndex((n) => n.id === anchor)
+    const from = sorted.findIndex((n) => n.id === anchor)
+    if (e.shiftKey && from >= 0) {
       const to = sorted.findIndex((n) => n.id === node.id)
       const [a, b] = from < to ? [from, to] : [to, from]
       selected = new Set(sorted.slice(a, b + 1).map((n) => n.id))
@@ -410,7 +461,9 @@
     clipboard = selection.map((n) => n.id)
   }
 
-  async function moveTo(ids, target) {
+  async function moveTo(list, target) {
+    const ids = list.filter((id) => id !== target)
+    if (ids.length === 0) return
     await guard(async () => {
       await post('/move', { ids, target })
       clipboard = []
@@ -434,6 +487,8 @@
     modal = {
       type: 'confirm',
       title: 'Endgültig löschen',
+      ok: 'Löschen',
+      danger: true,
       text: nodes.length === 1 ? `„${nodes[0].name}“ wird unwiderruflich gelöscht, auch bei Telegram.` : `${nodes.length} Einträge werden unwiderruflich gelöscht, auch bei Telegram.`,
       action: async () => {
         await post('/trash/purge', { ids: nodes.map((n) => n.id) })
@@ -443,102 +498,150 @@
   }
 
   async function logout() {
-    await post('/logout')
-    onlogout()
-  }
-
-  async function lockVault() {
-    if (!confirm('Tresor sperren? Freigaben, SFTP, WebDAV und laufende Übertragungen halten an, bis die Passphrase wieder eingegeben wird.')) return
     await guard(async () => {
-      await post('/lock')
+      await post('/logout')
       onlogout()
     })
   }
 
-  function showMenu(e, node) {
+  function lockVault() {
+    modal = {
+      type: 'confirm',
+      title: 'Tresor sperren',
+      text: 'Freigaben, SFTP, WebDAV und laufende Übertragungen halten an, bis die Passphrase wieder eingegeben wird.',
+      ok: 'Sperren',
+      action: async () => {
+        await post('/lock')
+        onlogout()
+      },
+    }
+  }
+
+  // One menu for right clicks and for the buttons of the toolbar, which it opens
+  // below. Its real height is only known once it is there, see placeMenu.
+  function openMenu(e, entries, options = {}) {
     e.preventDefault()
     e.stopPropagation()
+    if (options.id && menu?.id === options.id) {
+      menu = null
+      return
+    }
+    if (entries.length === 0) {
+      menu = null
+      return
+    }
+    const button = e.type === 'click' ? e.currentTarget.getBoundingClientRect() : null
+    menu = { x: button ? button.left : e.clientX, y: button ? button.bottom + 6 : e.clientY, focus: !!button && e.detail === 0, ...options, entries }
+  }
+
+  function placeMenu(el) {
+    const { width, height } = el.getBoundingClientRect()
+    el.style.left = `${Math.max(8, Math.min(menu.x, innerWidth - width - 8))}px`
+    el.style.top = `${Math.max(8, Math.min(menu.y, innerHeight - height - 8))}px`
+    if (menu.focus) el.querySelector('button')?.focus()
+  }
+
+  const uploadMenu = (e) =>
+    openMenu(
+      e,
+      [
+        { label: 'Dateien auswählen', icon: 'file', action: () => fileInput.click() },
+        { label: 'Ordner auswählen', icon: 'folder', action: pickFolderClick },
+      ],
+      { id: 'upload' },
+    )
+
+  const checkEntries = (ids, what) => [
+    { label: `${what} prüfen`, icon: 'shield', action: () => verifyNodes(ids()) },
+    { label: 'Inhalt prüfen (lädt herunter)', icon: 'scan', action: () => verifyNodes(ids(), true) },
+  ]
+
+  const shareEntries = (node) => [
+    { label: 'Teilen', icon: 'share', action: () => (modal = { type: 'share', node }) },
+    ...(node.shared ? [{ label: 'Freigabe beenden', icon: 'unlink', action: () => endShare(node) }] : []),
+  ]
+
+  function showMenu(e, node) {
     if (node && !selected.has(node.id)) selected = new Set([node.id])
+    const many = selected.size > 1
+    const title = node ? (many ? `${selected.size} ausgewählt` : node.name) : ''
     const entries = []
     if (mode === 'trash') {
       if (node) {
         entries.push({ label: 'Wiederherstellen', icon: 'restore', action: () => restore() })
-        entries.push({ label: 'Endgültig löschen', icon: 'trash', danger: true, action: () => purge() })
+        entries.push({ sep: true })
+        entries.push({ label: 'Endgültig löschen', icon: 'trash', danger: true, keys: 'Entf', action: () => purge() })
       }
     } else if (node) {
-      const many = selected.size > 1
-      if (!many) entries.push({ label: 'Öffnen', action: () => open(node), bold: true })
-      if (!many && editable(node)) entries.push({ label: 'Bearbeiten', icon: 'rename', action: () => (editing = node) })
+      const ids = () => selection.map((n) => n.id)
+      if (!many) entries.push({ label: 'Öffnen', icon: node.isDir ? 'folder' : 'open', keys: 'Enter', action: () => open(node), bold: true })
+      if (!many && editable(node)) entries.push({ label: 'Bearbeiten', icon: 'note', action: () => (editing = node) })
       entries.push({ label: many || node.isDir ? 'Als ZIP herunterladen' : 'Herunterladen', icon: 'download', action: () => download() })
-      entries.push({ label: many ? 'Auswahl prüfen' : node.isDir ? 'Ordner prüfen' : 'Datei prüfen', icon: 'check', action: () => verifyNodes(selection.map((n) => n.id)) })
-      entries.push({ label: 'Inhalt prüfen (lädt herunter)', icon: 'download', action: () => verifyNodes(selection.map((n) => n.id), true) })
-      if (!many) entries.push({ label: 'Teilen', icon: 'share', action: () => (modal = { type: 'share', node }) })
-      if (!many && node.shared) entries.push({ label: 'Freigabe beenden', icon: 'link', action: () => endShare(node) })
+      if (!many) entries.push(...shareEntries(node))
       entries.push({ sep: true })
-      entries.push({ label: 'Ausschneiden', icon: 'cut', action: cut })
-      if (!many) entries.push({ label: 'Umbenennen', icon: 'rename', action: () => rename(node) })
-      entries.push({ label: 'Löschen', icon: 'trash', danger: true, action: () => remove() })
-      if (!many) {
-        entries.push({ sep: true })
-        entries.push({ label: 'Eigenschaften', icon: 'info', action: () => (modal = { type: 'props', node }) })
-      }
+      entries.push({ label: 'Ausschneiden', icon: 'cut', keys: 'Strg+X', action: cut })
+      if (!many) entries.push({ label: 'Umbenennen', icon: 'rename', keys: 'F2', action: () => rename(node) })
+      entries.push({ sep: true })
+      entries.push(...checkEntries(ids, many ? 'Auswahl' : node.isDir ? 'Ordner' : 'Datei'))
+      if (!many) entries.push({ label: 'Eigenschaften', icon: 'info', action: () => (modal = { type: 'props', node }) })
+      entries.push({ sep: true })
+      entries.push({ label: 'Löschen', icon: 'trash', danger: true, keys: 'Entf', action: () => remove() })
     } else if (mode === 'files') {
-      entries.push({ label: 'Neuer Ordner', icon: 'plus', action: () => newFolder() })
+      entries.push({ label: 'Neuer Ordner', icon: 'folderPlus', action: () => newFolder() })
       entries.push({ label: 'Neues Textdokument', icon: 'note', action: () => newTextDocument() })
       entries.push({ label: 'Dateien hochladen', icon: 'upload', action: () => fileInput.click() })
-      if (clipboard.length) entries.push({ label: `Einfügen (${clipboard.length})`, icon: 'paste', action: paste })
+      entries.push({ label: 'Ordner hochladen', icon: 'folder', action: pickFolderClick })
+      if (clipboard.length) entries.push({ label: `Einfügen (${clipboard.length})`, icon: 'paste', keys: 'Strg+V', action: paste })
       entries.push({ sep: true })
-      entries.push({ label: 'Ordner prüfen', icon: 'check', action: () => verifyNodes([currentId]) })
-      entries.push({ label: 'Inhalt prüfen (lädt herunter)', icon: 'download', action: () => verifyNodes([currentId], true) })
-      entries.push({ label: 'Aktualisieren', icon: 'refresh', action: refreshAll })
+      entries.push(...checkEntries(() => [currentId], 'Ordner'))
+      entries.push({ sep: true })
+      entries.push({ label: 'Aktualisieren', icon: 'refresh', keys: 'F5', action: refreshAll })
     }
-    placeMenu(e, entries)
-  }
-
-  function placeMenu(e, entries) {
-    if (entries.length === 0) return
-    const height = entries.reduce((h, i) => h + (i.sep ? 9 : 32), 12)
-    menu = {
-      x: Math.min(e.clientX, innerWidth - 258),
-      y: Math.max(8, Math.min(e.clientY, innerHeight - height - 8)),
-      entries,
-    }
+    openMenu(e, entries, { title })
   }
 
   function treeMenu(e, node) {
-    e.preventDefault()
-    e.stopPropagation()
     const root = node.id === ROOT
     const entries = [
-      { label: 'Öffnen', bold: true, action: () => go(node.id) },
-      { label: 'Neuer Ordner', icon: 'plus', action: () => newFolder(node.id) },
+      { label: 'Öffnen', icon: 'folder', bold: true, action: () => go(node.id) },
+      { label: 'Neuer Ordner', icon: 'folderPlus', action: () => newFolder(node.id) },
       { label: 'Als ZIP herunterladen', icon: 'download', action: () => download([node]) },
-      { label: 'Ordner prüfen', icon: 'check', action: () => verifyNodes([node.id]) },
-      { label: 'Inhalt prüfen (lädt herunter)', icon: 'download', action: () => verifyNodes([node.id], true) },
+      ...(root ? [] : shareEntries(node)),
+      { sep: true },
+      ...(root ? [] : [{ label: 'Umbenennen', icon: 'rename', action: () => rename(node) }]),
+      ...checkEntries(() => [node.id], 'Ordner'),
+      { label: 'Eigenschaften', icon: 'info', action: () => (modal = { type: 'props', node }) },
+      ...(root ? [] : [{ sep: true }, { label: 'Löschen', icon: 'trash', danger: true, action: () => remove([node]) }]),
     ]
-    if (!root) {
-      entries.push({ label: 'Teilen', icon: 'share', action: () => (modal = { type: 'share', node }) })
-      if (node.shared) entries.push({ label: 'Freigabe beenden', icon: 'link', action: () => endShare(node) })
-      entries.push({ sep: true })
-      entries.push({ label: 'Umbenennen', icon: 'rename', action: () => rename(node) })
-      entries.push({ label: 'Löschen', icon: 'trash', danger: true, action: () => remove([node]) })
-    }
-    entries.push({ sep: true })
-    entries.push({ label: 'Eigenschaften', icon: 'info', action: () => (modal = { type: 'props', node }) })
-    placeMenu(e, entries)
+    openMenu(e, entries, { title: root ? 'Dieser Speicher' : node.name })
   }
 
   function navMenu(e) {
-    e.preventDefault()
-    e.stopPropagation()
-    placeMenu(e, [
-      { label: 'Neuer Ordner', icon: 'plus', action: () => newFolder(ROOT) },
+    openMenu(e, [
+      { label: 'Neuer Ordner', icon: 'folderPlus', action: () => newFolder(ROOT) },
       { label: 'Aktualisieren', icon: 'refresh', action: refreshAll },
     ])
   }
 
+  function menuKey(e) {
+    if (e.key === 'Escape') {
+      menu = null
+    } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) {
+      e.preventDefault()
+      const all = [...document.querySelectorAll('.menu button')]
+      const at = all.indexOf(document.activeElement)
+      const next = e.key === 'Home' ? 0 : e.key === 'End' ? -1 : e.key === 'ArrowDown' ? (at + 1) % all.length : at <= 0 ? -1 : at - 1
+      all.at(next)?.focus()
+    }
+  }
+
   function onKey(e) {
-    if (modal || editing || e.target.closest('input, select, textarea, dialog')) return
+    if (modal || conflict || editing || e.target.closest?.('input, select, textarea, dialog')) return
+    if (menu) {
+      menuKey(e)
+      return
+    }
+    const listed = mode === 'files' || mode === 'search' || mode === 'trash'
     const ctrl = e.ctrlKey || e.metaKey
     if (e.key === 'Delete') {
       mode === 'trash' ? purge() : canEdit && remove()
@@ -546,13 +649,14 @@
       e.preventDefault()
       rename()
     } else if (e.key === 'Enter' && single) {
-      open(single)
+      // Enter on a button presses that button.
+      if (!e.target.closest?.('button:not(.tile), a')) open(single)
     } else if (e.key === 'Backspace' && mode === 'files') {
       goUp()
     } else if (e.key === 'F5') {
       e.preventDefault()
       refreshAll()
-    } else if (ctrl && e.key === 'a') {
+    } else if (ctrl && e.key === 'a' && listed) {
       e.preventDefault()
       selected = new Set(items.map((n) => n.id))
     } else if (ctrl && e.key === 'x' && canEdit) {
@@ -562,7 +666,6 @@
     } else if (e.key === 'Escape') {
       selected = new Set()
       clipboard = []
-      menu = null
     } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       if (sorted.length === 0) return
       e.preventDefault()
@@ -584,6 +687,13 @@
     return [...e.dataTransfer.types].includes('Files')
   }
 
+  // Next to the file list a dropped file would replace the page and stop uploads.
+  function catchFiles(e) {
+    if (e.defaultPrevented || !e.dataTransfer || !hasFiles(e) || e.target.closest?.('.cm-editor, input[type="file"]')) return
+    e.preventDefault()
+    e.dataTransfer.dropEffect = 'none'
+  }
+
   async function onDrop(e) {
     dragging = false
     if (!hasFiles(e) || mode !== 'files') return
@@ -597,8 +707,7 @@
     if (!raw || !node.isDir) return
     e.preventDefault()
     e.stopPropagation()
-    const ids = JSON.parse(raw).filter((id) => id !== node.id)
-    if (ids.length) moveTo(ids, node.id)
+    moveTo(JSON.parse(raw), node.id)
   }
 
   function pickFiles(e) {
@@ -623,13 +732,19 @@
     resumeInput.click()
   }
 
-  async function discardUpload(row) {
-    if (!confirm(`Unfertigen Upload „${row.name}“ verwerfen?`)) return
-    await guard(async () => {
-      if (row.item) await cancelUpload(row.item)
-      else await api(`/uploads/${row.upload.id}`, { method: 'DELETE' })
-      await load()
-    })
+  function discardUpload(row) {
+    modal = {
+      type: 'confirm',
+      title: 'Upload verwerfen',
+      text: `Der unfertige Upload „${row.name}“ wird abgebrochen, das schon Übertragene gelöscht.`,
+      ok: 'Verwerfen',
+      danger: true,
+      action: async () => {
+        if (row.item) await cancelUpload(row.item)
+        else await api(`/uploads/${row.upload.id}`, { method: 'DELETE' })
+        await load()
+      },
+    }
   }
 
   const rowState = (row) => {
@@ -648,21 +763,26 @@
     await refreshAll()
   }
 
+  let modalRun = null
   async function submitModal(value) {
     const m = modal
+    const run = {}
     modal = { ...m, busy: true, error: '' }
+    modalRun = run
     try {
       await m.action(value)
-      modal = null
+      if (modal?.busy && modalRun === run) modal = null
     } catch (err) {
-      modal = { ...m, busy: false, error: err.message, value }
+      // Closed in the meantime: the message still has to show up somewhere.
+      if (modal?.busy && modalRun === run) modal = { ...m, busy: false, error: err.message, value }
+      else error = err.message
     }
   }
 
   // Conflicts of parallel uploads queue up, so only one question shows at a time.
   let conflictChain = Promise.resolve()
   uploads.resolveConflict = (name) => {
-    const answer = conflictChain.then(() => new Promise((resolve) => (modal = { type: 'conflict', name, resolve })))
+    const answer = conflictChain.then(() => new Promise((resolve) => (conflict = { name, resolve })))
     conflictChain = answer.catch(() => {})
     return answer
   }
@@ -700,19 +820,23 @@
   let reloadTimer = 0
   function reloadSoon() {
     clearTimeout(reloadTimer)
-    reloadTimer = setTimeout(load, 250)
+    reloadTimer = setTimeout(refreshAll, 250)
   }
 
   // The Android app opens its admin pages as #settings, #logs or #shares.
-  $effect(() => {
-    const hash = location.hash.slice(1)
-    if (hash === 'settings') modal = { type: 'settings' }
-    else if (hash === 'logs' || hash === 'shares') setMode(hash)
-  })
+  // Untracked, or every later change of the view would run this again.
+  $effect(() =>
+    untrack(() => {
+      loadRoot()
+      const hash = location.hash.slice(1)
+      if (hash === 'settings') modal = { type: 'settings' }
+      if (hash === 'logs' || hash === 'shares') setMode(hash)
+      else load()
+      if (!live()) poll()
+    }),
+  )
 
   $effect(() => {
-    load()
-    if (!live()) poll()
     const offs = [
       on('stats', (st) => (stats = st)),
       on('verify', gotVerify),
@@ -722,6 +846,9 @@
     ]
     const timer = setInterval(() => {
       if (!live()) poll()
+      // A small file can reach Telegram before this page knows its id, so no
+      // event would ever finish it.
+      else if (uploads.items.some((i) => i.state === 'server' && !i.job)) api('/jobs').then(gotJobs, () => {})
     }, 2000)
     return () => {
       offs.forEach((off) => off())
@@ -730,10 +857,22 @@
     }
   })
 
+  const shareClosed = () => {
+    modal = null
+    load()
+  }
+
   const pendingTotal = $derived(uploads.items.filter((i) => ['queued', 'running', 'server'].includes(i.state)).length)
 </script>
 
-<svelte:window bind:innerWidth={windowWidth} onkeydown={onKey} onclick={() => { menu = null; uploadMenu = false }} />
+<svelte:window
+  bind:innerWidth={windowWidth}
+  onkeydown={onKey}
+  onclick={() => (menu = null)}
+  onpointerdowncapture={(e) => { if (menu && !e.target.closest?.('.menu, [aria-haspopup]')) menu = null }}
+  ondragover={catchFiles}
+  ondrop={catchFiles}
+/>
 
 {#snippet uploadActions(row)}
   <span class="tmp-actions">
@@ -743,130 +882,159 @@
   </span>
 {/snippet}
 
+{#snippet navLink(id, icon, label, count)}
+  <button class="link" class:active={mode === id} aria-current={mode === id ? 'page' : undefined} onclick={() => setMode(id)}>
+    <Icon name={icon} /><span>{label}</span>{#if count}<b class="count">{count}</b>{/if}
+  </button>
+{/snippet}
+
+{#snippet sortHead(key, label)}
+  <button onclick={() => sortBy(key)}>
+    <span>{label}</span>{#if sort.key === key}<i class="arrow" class:desc={sort.dir < 0}><Icon name="up" size={13} /></i>{/if}
+  </button>
+{/snippet}
+
 <input type="file" hidden bind:this={resumeInput} onchange={pickResume} />
 <input type="file" multiple hidden bind:this={fileInput} onchange={pickFiles} />
 <input type="file" webkitdirectory hidden bind:this={folderInput} onchange={pickFolder} />
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="app" oncontextmenu={(e) => { if (!e.target.closest('input, textarea')) e.preventDefault() }}>
-  <div class="bar toolbar" role="toolbar" aria-label="Aktionen">
-    <button class="icon only-narrow" aria-label="Navigation" onclick={(e) => { e.stopPropagation(); navOpen = !navOpen }}><Icon name="menu" /></button>
-    {#if mode === 'trash'}
-      <button class="tool" disabled={!selection.length} onclick={() => restore()}><Icon name="restore" /><span>Wiederherstellen</span></button>
-      <button class="tool" disabled={!selection.length} onclick={() => purge()}><Icon name="trash" /><span>Endgültig löschen</span></button>
-      <button class="tool" disabled={!items.length} onclick={() => purge(items)}><Icon name="trash" /><span>Papierkorb leeren</span></button>
-    {:else if mode === 'files' || mode === 'search'}
-      <button class="tool" aria-label="Neuer Ordner" title="Neuer Ordner" disabled={mode !== 'files'} onclick={() => newFolder()}><Icon name="plus" /><span>Neuer Ordner</span></button>
-      <button class="tool" aria-label="Neues Textdokument" title="Neues Textdokument" disabled={mode !== 'files'} onclick={() => newTextDocument()}><Icon name="note" /><span>Textdokument</span></button>
-      <div class="split">
-        <button class="tool" aria-label="Hochladen" title="Hochladen" disabled={mode !== 'files'} onclick={(e) => { e.stopPropagation(); uploadMenu = !uploadMenu }} aria-haspopup="menu" aria-expanded={uploadMenu}>
-          <Icon name="upload" /><span>Hochladen</span>
-        </button>
-        {#if uploadMenu}
-          <div class="menu drop" role="menu">
-            <button role="menuitem" onclick={() => fileInput.click()}>Dateien auswählen</button>
-            <button role="menuitem" onclick={pickFolderClick}>Ordner auswählen</button>
-          </div>
-        {/if}
-      </div>
-      <button
-        class="tool mode"
-        class:plain={!encrypt}
-        disabled={mode !== 'files'}
-        title="{encrypt ? 'Verschlüsselt' : 'Unverschlüsselt'}: gilt für den nächsten Upload in diesem Ordner"
-        aria-label="Uploads verschlüsseln"
-        aria-pressed={encrypt}
-        onclick={() => (encrypt = !encrypt)}
-      >
-        <Icon name={encrypt ? 'lock' : 'unlock'} /><span>{encrypt ? 'Verschlüsselt' : 'Unverschlüsselt'}</span>
-      </button>
-      <i class="sep"></i>
-      <button class="tool" aria-label="Herunterladen" title="Herunterladen" disabled={!selection.length} onclick={() => download()}><Icon name="download" /></button>
-      <button class="tool" aria-label="Teilen" title="Teilen" disabled={!single} onclick={() => (modal = { type: 'share', node: single })}><Icon name="share" /></button>
-      <button class="tool" aria-label="Umbenennen" title="Umbenennen (F2)" disabled={!single} onclick={() => rename()}><Icon name="rename" /></button>
-      <button class="tool" aria-label="Ausschneiden" title="Ausschneiden (Strg+X)" disabled={!selection.length} onclick={cut}><Icon name="cut" /></button>
-      <button class="tool" aria-label="Einfügen" title="Einfügen (Strg+V)" disabled={!clipboard.length || mode !== 'files'} onclick={paste}><Icon name="paste" /></button>
-      <button class="tool" aria-label="Löschen" title="Löschen (Entf)" disabled={!selection.length} onclick={() => remove()}><Icon name="trash" /></button>
-      <i class="sep"></i>
-      <button class="tool" aria-label="Ordner prüfen" title="Prüft ohne Download, ob alle Dateien in diesem Ordner noch bei Telegram liegen" disabled={mode !== 'files'} onclick={() => verifyNodes([currentId])}><Icon name="check" /><span>Ordner prüfen</span></button>
-    {/if}
-    <span class="grow"></span>
-    {#if (mode === 'files' || mode === 'search' || mode === 'trash') && view === 'details' && windowWidth >= 760}
-      <button class="tool" aria-label="Spalten" title="Spalten auswählen" onclick={showColumnMenu}><Icon name="columns" /><span>Spalten</span></button>
-    {/if}
-    {#if mode !== 'shares' && mode !== 'logs'}
-      <button class="tool" aria-label="Ansicht wechseln" title={view === 'details' ? 'Große Symbole' : 'Details'} onclick={() => setView(view === 'details' ? 'icons' : 'details')}>
-        <Icon name={view === 'details' ? 'grid' : 'list'} />
-      </button>
-    {/if}
-  </div>
+  {#if navOpen}
+    <button class="scrim" aria-label="Menü schließen" onclick={() => (navOpen = false)}></button>
+  {/if}
+  <aside class="nav" class:open={navOpen} aria-label="Navigation" oncontextmenu={navMenu}>
+    <div class="brand">
+      <FileIcon node={{ isDir: true }} size={26} open />
+      <strong>Telegram Explorer</strong>
+      <button class="icon only-narrow" aria-label="Menü schließen" onclick={() => (navOpen = false)}><Icon name="close" /></button>
+    </div>
 
-  <div class="bar address">
-    <button class="icon" aria-label="Zurück" disabled={!back.length} onclick={goBack}><Icon name="back" /></button>
-    <button class="icon" aria-label="Vorwärts" disabled={!forward.length} onclick={goForward}><Icon name="forward" /></button>
-    <button class="icon" aria-label="Übergeordneter Ordner" disabled={mode !== 'files' || path.length < 2} onclick={goUp}><Icon name="up" /></button>
-    <nav class="crumbs" aria-label="Pfad">
-      {#if mode === 'trash'}
-        <span class="crumb static">Papierkorb</span>
-      {:else if mode === 'shares'}
-        <span class="crumb static">Freigaben</span>
-      {:else if mode === 'logs'}
-        <span class="crumb static">Protokoll</span>
-      {:else if mode === 'search'}
-        <span class="crumb static">Suchergebnisse für „{query}“</span>
-      {:else}
-        {#each path as part, i (part.id)}
-          {#if i > 0}<Icon name="chevron" size={10} />{/if}
-          <button class="crumb" onclick={() => go(part.id)}>{part.name || 'Dieser Speicher'}</button>
-        {/each}
+    <h2>Ordner</h2>
+    <div class="tree" role="tree" aria-label="Ordner">
+      {#if rootNode}
+        <TreeNode node={rootNode} label="Dieser Speicher" currentId={mode === 'files' ? currentId : 0} version={treeVersion} onnavigate={go} ondropnodes={moveTo} oncontext={treeMenu} startOpen />
       {/if}
-    </nav>
-    <button class="icon" aria-label="Aktualisieren" onclick={refreshAll}><Icon name="refresh" /></button>
-    <label class="search">
-      <Icon name="search" size={14} />
-      <input type="search" placeholder="Suchen" aria-label="Suchen" bind:value={query} oninput={onSearch} />
-    </label>
-  </div>
-
-  {#if sharedCount && mode === 'files'}
-    <div class="shared-banner" role="status">
-      <span>{sharedCount === 1 ? '1 geteilte Datei' : `${sharedCount} geteilte Dateien`} in diesen Ordner hochladen?</span>
-      <button class="primary" onclick={uploadShared}>Hochladen</button>
-      <button class="secondary" onclick={() => send({ type: 'sharedDrop' })}>Verwerfen</button>
     </div>
-  {/if}
 
-  {#if error}
-    <div class="error" role="alert">
-      <span>{error}</span>
-      <button class="icon" aria-label="Meldung schließen" onclick={() => (error = '')}><Icon name="close" size={12} /></button>
+    <div class="links">
+      <h2>Verwaltung</h2>
+      {@render navLink('shares', 'link', 'Freigaben', stats?.shares)}
+      {@render navLink('trash', 'trash', 'Papierkorb', stats?.trashFiles)}
+      {@render navLink('logs', 'history', 'Protokoll', 0)}
+      <button class="link" onclick={() => { navOpen = false; modal = { type: 'settings' } }}><Icon name="settings" /><span>Einstellungen</span></button>
+      {#if isApp}
+        <button class="link" onclick={() => send({ type: 'lock' })}><Icon name="phone" /><span>App sperren</span></button>
+        <button class="link" onclick={() => send({ type: 'appSettings' })}><Icon name="settings" /><span>App-Einstellungen</span></button>
+      {/if}
     </div>
-  {/if}
 
-  <div class="body">
-    <aside class="nav" class:open={navOpen} aria-label="Navigation" oncontextmenu={navMenu}>
-      <div class="tree" role="tree" aria-label="Ordner">
-        {#if rootNode}
-          <TreeNode node={rootNode} label="Dieser Speicher" currentId={mode === 'files' ? currentId : 0} version={treeVersion} onnavigate={go} ondropnodes={moveTo} oncontext={treeMenu} startOpen />
-        {/if}
+    <div class="account">
+      <div class="who">
+        <i aria-hidden="true">{(app.username ?? '?').slice(0, 1).toUpperCase()}</i>
+        <div><strong>{app.username}</strong><small title={app.telegram?.user}>{app.telegram?.user ?? 'Telegram'}</small></div>
       </div>
-      <div class="links">
-        <button class:active={mode === 'shares'} onclick={() => setMode('shares')}><Icon name="link" /><span>Freigaben</span></button>
-        <button class:active={mode === 'trash'} onclick={() => setMode('trash')}><Icon name="trash" /><span>Papierkorb</span></button>
-        <button class:active={mode === 'logs'} onclick={() => setMode('logs')}><Icon name="list" /><span>Protokoll</span></button>
-        <button onclick={() => (modal = { type: 'settings' })}><Icon name="settings" /><span>Einstellungen</span></button>
-        {#if isApp}
-          <button onclick={() => send({ type: 'lock' })}><Icon name="lock" /><span>App sperren</span></button>
-          <button onclick={() => send({ type: 'appSettings' })}><Icon name="settings" /><span>App-Einstellungen</span></button>
-        {/if}
-        <button onclick={lockVault}><Icon name="lock" /><span>Tresor sperren</span></button>
-        <button onclick={logout}><Icon name="logout" /><span>Abmelden</span></button>
-      </div>
-    </aside>
+      <button class="secondary" title="Tresor sperren" onclick={lockVault}><Icon name="lock" size={16} />Sperren</button>
+      <button class="secondary" onclick={logout}><Icon name="logout" size={16} />Abmelden</button>
+    </div>
+  </aside>
 
+  <div class="main">
+    <div class="address">
+      <button class="icon only-narrow" aria-label="Menü" aria-expanded={navOpen} onclick={() => (navOpen = true)}><Icon name="menu" /></button>
+      <div class="steps">
+        <button class="icon" aria-label="Zurück" title="Zurück" disabled={mode === 'files' && !back.length} onclick={goBack}><Icon name="back" /></button>
+        <button class="icon" aria-label="Vorwärts" title="Vorwärts" disabled={mode !== 'files' || !forward.length} onclick={goForward}><Icon name="forward" /></button>
+        <button class="icon" aria-label="Übergeordneter Ordner" title="Übergeordneter Ordner" disabled={mode !== 'files' || path.length < 2} onclick={goUp}><Icon name="up" /></button>
+      </div>
+      <nav class="crumbs" aria-label="Pfad">
+        {#if mode === 'trash'}
+          <span class="crumb static">Papierkorb</span>
+        {:else if mode === 'shares'}
+          <span class="crumb static">Freigaben</span>
+        {:else if mode === 'logs'}
+          <span class="crumb static">Protokoll</span>
+        {:else if mode === 'search'}
+          <span class="crumb static">Suchergebnisse für „{query}“</span>
+        {:else}
+          {#each path as part, i (part.id)}
+            {#if i > 0}<Icon name="chevron" size={12} />{/if}
+            <button class="crumb" class:here={i === path.length - 1} onclick={() => go(part.id)}>{part.name || 'Dieser Speicher'}</button>
+          {/each}
+        {/if}
+      </nav>
+      <button class="icon" aria-label="Aktualisieren" title="Aktualisieren (F5)" onclick={refreshAll}><Icon name="refresh" /></button>
+      <label class="search">
+        <Icon name="search" size={16} />
+        <input type="search" placeholder="Suchen" aria-label="Suchen" bind:value={query} oninput={onSearch} />
+      </label>
+    </div>
+
+    {#if mode === 'files' || mode === 'search' || mode === 'trash'}
+      <div class="toolbar" class:bin={mode === 'trash'} class:picked={selection.length} role="toolbar" aria-label="Aktionen">
+        {#if mode === 'trash'}
+          <button class="secondary" aria-label="Wiederherstellen" title="Wiederherstellen" disabled={!selection.length} onclick={() => restore()}><Icon name="restore" /><span>Wiederherstellen</span></button>
+          <button class="secondary warnish" aria-label="Endgültig löschen" title="Endgültig löschen (Entf)" disabled={!selection.length} onclick={() => purge()}><Icon name="trash" /><span>Endgültig löschen</span></button>
+          <button class="secondary warnish" disabled={!items.length} onclick={() => purge(items)}>Papierkorb leeren</button>
+        {:else}
+          <div class="create">
+            <button class="primary" disabled={mode !== 'files'} onclick={uploadMenu} aria-haspopup="menu" aria-expanded={menu?.id === 'upload'}>
+              <Icon name="upload" />Hochladen<Icon name="down" size={14} />
+            </button>
+            <button class="secondary" aria-label="Neuer Ordner" title="Neuer Ordner" disabled={mode !== 'files'} onclick={() => newFolder()}><Icon name="folderPlus" /><span>Neuer Ordner</span></button>
+            <button class="secondary text-doc" aria-label="Neues Textdokument" title="Neues Textdokument" disabled={mode !== 'files'} onclick={() => newTextDocument()}><Icon name="note" /><span>Textdokument</span></button>
+            <button
+              class="secondary mode"
+              class:plain={!encrypt}
+              disabled={mode !== 'files'}
+              title="{encrypt ? 'Verschlüsselt' : 'Unverschlüsselt'}: gilt für den nächsten Upload in diesem Ordner"
+              aria-label="Uploads verschlüsseln"
+              aria-pressed={encrypt}
+              onclick={() => (encrypt = !encrypt)}
+            >
+              <Icon name={encrypt ? 'lock' : 'unlock'} /><span>{encrypt ? 'Verschlüsselt' : 'Unverschlüsselt'}</span>
+            </button>
+          </div>
+          <button class="secondary only-narrow unpick" aria-label="Auswahl aufheben" onclick={() => (selected = new Set())}><Icon name="close" size={16} />{selection.length}</button>
+          <div class="group selection" role="group" aria-label="Auswahl">
+            <button aria-label="Herunterladen" title="Herunterladen" disabled={!selection.length} onclick={() => download()}><Icon name="download" /></button>
+            <button aria-label="Teilen" title="Teilen" disabled={!single} onclick={() => (modal = { type: 'share', node: single })}><Icon name="share" /></button>
+            <button aria-label="Umbenennen" title="Umbenennen (F2)" disabled={!single} onclick={() => rename()}><Icon name="rename" /></button>
+            <button aria-label="Ausschneiden" title="Ausschneiden (Strg+X)" disabled={!selection.length} onclick={cut}><Icon name="cut" /></button>
+            <button class="paste" aria-label="Einfügen" title="Einfügen (Strg+V)" disabled={!clipboard.length || mode !== 'files'} onclick={paste}><Icon name="paste" /></button>
+            <button class="danger" aria-label="Löschen" title="Löschen (Entf)" disabled={!selection.length} onclick={() => remove()}><Icon name="trash" /></button>
+          </div>
+          <button class="secondary check" aria-label="Ordner prüfen" title="Prüft ohne Download, ob alle Dateien in diesem Ordner noch bei Telegram liegen" disabled={mode !== 'files'} onclick={() => verifyNodes([currentId])}><Icon name="shield" /><span>Ordner prüfen</span></button>
+        {/if}
+        <span class="grow"></span>
+        {#if view === 'details' && windowWidth >= 760}
+          <button class="secondary cols" aria-label="Spalten" title="Spalten auswählen" aria-haspopup="menu" aria-expanded={menu?.id === 'columns'} onclick={showColumnMenu}><Icon name="columns" /><span>Spalten</span></button>
+        {/if}
+        <div class="group" role="group" aria-label="Ansicht">
+          <button class:on={view === 'details'} aria-pressed={view === 'details'} aria-label="Details" title="Details" onclick={() => setView('details')}><Icon name="list" /></button>
+          <button class:on={view === 'icons'} aria-pressed={view === 'icons'} aria-label="Große Symbole" title="Große Symbole" onclick={() => setView('icons')}><Icon name="grid" /></button>
+        </div>
+      </div>
+    {/if}
+
+    {#if sharedCount && mode === 'files'}
+      <div class="shared-banner" role="status">
+        <span>{sharedCount === 1 ? '1 geteilte Datei' : `${sharedCount} geteilte Dateien`} in diesen Ordner hochladen?</span>
+        <button class="primary" onclick={uploadShared}>Hochladen</button>
+        <button class="secondary" onclick={() => send({ type: 'sharedDrop' })}>Verwerfen</button>
+      </div>
+    {/if}
+
+    {#if error}
+      <div class="error" role="alert">
+        <span>{error}</span>
+        <button class="icon" aria-label="Meldung schließen" onclick={() => (error = '')}><Icon name="close" size={14} /></button>
+      </div>
+    {/if}
+
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
     <main
       class="pane"
-      class:dragging
       aria-label="Dateien"
       oncontextmenu={(e) => showMenu(e, null)}
       onclick={(e) => { if (e.target === e.currentTarget || e.target.classList.contains('grid')) selected = new Set() }}
@@ -874,42 +1042,99 @@
       ondragleave={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) dragging = false }}
       ondrop={onDrop}
     >
-      {#if mode === 'shares'}
-        <Shares onerror={(m) => (error = m)} />
-      {:else if mode === 'logs'}
-        <Logs onerror={(m) => (error = m)} />
-      {:else if items.length === 0 && unfinishedRows.length === 0}
-        <div class="empty">
-          {#if mode === 'trash'}
-            <p>Der Papierkorb ist leer.</p>
-          {:else if mode === 'search'}
-            <p>Keine Treffer.</p>
-          {:else}
-            <p>Dieser Ordner ist leer.</p>
-            <small>Dateien hierher ziehen oder über „Hochladen“ auswählen.</small>
-          {/if}
-        </div>
-      {:else if view === 'details'}
-        <table style="min-width:{tableWidth}px">
-          <thead>
-            <tr oncontextmenu={showColumnMenu}>
-              <th><button onclick={() => sortBy('name')}>Name {sort.key === 'name' ? (sort.dir > 0 ? '▲' : '▼') : ''}</button></th>
-              {#each shownColumns as col (col.key)}
-                <th class:right={col.right} style="width:{widthOf(col)}px">
-                  <button onclick={() => sortBy(col.key)}>{col.label} {sort.key === col.key ? (sort.dir > 0 ? '▲' : '▼') : ''}</button>
-                  <!-- svelte-ignore a11y_no_static_element_interactions -->
-                  <span class="grip" onpointerdown={(e) => startResize(e, col)}></span>
-                </th>
+      <div class="scroll">
+        {#if mode === 'shares'}
+          <Shares version={treeVersion} onerror={(m) => (error = m)} />
+        {:else if mode === 'logs'}
+          <Logs version={treeVersion} onerror={(m) => (error = m)} />
+        {:else if items.length === 0 && unfinishedRows.length === 0}
+          <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+          <div class="empty">
+            {#if !loaded}
+              <p>Wird geladen …</p>
+            {:else if mode === 'trash'}
+              <Icon name="trash" size={44} />
+              <p>Der Papierkorb ist leer.</p>
+            {:else if mode === 'search'}
+              <Icon name="search" size={44} />
+              <p>Keine Treffer.</p>
+            {:else}
+              <Icon name="folder" size={44} />
+              <p>Dieser Ordner ist leer.</p>
+              <small>Dateien hierher ziehen oder über „Hochladen“ auswählen.</small>
+            {/if}
+          </div>
+        {:else if view === 'details'}
+          <table style="min-width:{tableWidth}px">
+            <thead>
+              <tr oncontextmenu={showColumnMenu}>
+                <th aria-sort={sort.key === 'name' ? (sort.dir > 0 ? 'ascending' : 'descending') : undefined}>{@render sortHead('name', 'Name')}</th>
+                {#each shownColumns as col (col.key)}
+                  <th class:right={col.right} style="width:{widthOf(col)}px" aria-sort={sort.key === col.key ? (sort.dir > 0 ? 'ascending' : 'descending') : undefined}>
+                    {@render sortHead(col.key, columnLabel(col))}
+                    <!-- svelte-ignore a11y_no_static_element_interactions -->
+                    <span class="grip" onpointerdown={(e) => startResize(e, col)}></span>
+                  </th>
+                {/each}
+              </tr>
+            </thead>
+            <tbody>
+              {#each sorted as node (node.id)}
+                <tr
+                  id="item-{node.id}"
+                  class:selected={selected.has(node.id)}
+                  class:cut={clipboard.includes(node.id)}
+                  draggable={canEdit}
+                  onclick={(e) => clickItem(e, node)}
+                  ondblclick={() => open(node)}
+                  oncontextmenu={(e) => showMenu(e, node)}
+                  ondragstart={(e) => onDragStart(e, node)}
+                  ondragover={(e) => { if (node.isDir && !hasFiles(e)) e.preventDefault() }}
+                  ondrop={(e) => dropOnFolder(e, node)}
+                >
+                  <td class="c-name">
+                    <div class="cell">
+                      <FileIcon {node} size={22} /><span class="label" title={node.name}>{node.name}</span>
+                      {#if node.shared}<i class="shared" title="Wird geteilt"><Icon name="link" size={15} /></i>{/if}
+                    </div>
+                  </td>
+                  {#each shownColumns as col (col.key)}
+                    <td class:right={col.right} class:mono={col.mono} class:bad={col.key === 'state' && (node.verifyStatus === 'bad' || node.state === 'failed')} title={col.text(node)}>{col.text(node)}</td>
+                  {/each}
+                </tr>
               {/each}
-            </tr>
-          </thead>
-          <tbody>
+              {#each unfinishedRows as row (row.key)}
+                <tr class="tmp">
+                  <td class="c-name" colspan={windowWidth < 760 ? shownColumns.length + 1 : 1}>
+                    <div class="cell">
+                      <FileIcon node={{ name: row.name, isDir: false, encrypted: row.encrypted }} size={22} /><span class="label">{row.name}<span class="ext">.tmp</span></span>
+                      {#if windowWidth < 760}{@render uploadActions(row)}{/if}
+                    </div>
+                  </td>
+                  {#if windowWidth >= 760}
+                    <td colspan={Math.max(1, shownColumns.length)}>
+                      <div class="tmp-line">
+                        <progress max={row.size || 1} value={row.received}></progress>
+                        <span class="tmp-text" title={rowState(row)}>{rowState(row)}</span>
+                        {@render uploadActions(row)}
+                      </div>
+                    </td>
+                  {/if}
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        {:else}
+          <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+          <div class="grid">
             {#each sorted as node (node.id)}
-              <tr
+              <button
                 id="item-{node.id}"
+                class="tile"
                 class:selected={selected.has(node.id)}
                 class:cut={clipboard.includes(node.id)}
                 draggable={canEdit}
+                title={node.name}
                 onclick={(e) => clickItem(e, node)}
                 ondblclick={() => open(node)}
                 oncontextmenu={(e) => showMenu(e, node)}
@@ -917,130 +1142,91 @@
                 ondragover={(e) => { if (node.isDir && !hasFiles(e)) e.preventDefault() }}
                 ondrop={(e) => dropOnFolder(e, node)}
               >
-                <td class="c-name">
-                  <div class="cell">
-                    <FileIcon {node} /><span class="label">{node.name}</span>
-                    {#if node.shared}<i class="shared" title="Wird geteilt"><Icon name="link" size={14} /></i>{/if}
-                  </div>
-                </td>
-                {#each shownColumns as col (col.key)}
-                  <td class:right={col.right} class:mono={col.mono} class:bad={col.key === 'state' && node.verifyStatus === 'bad'} title={col.text(node)}>{col.text(node)}</td>
-                {/each}
-              </tr>
+                <span class="media"><FileIcon {node} size={node.thumb ? 88 : 60} thumb /></span>
+                <span class="caption">{node.name}</span>
+                {#if node.shared}<i class="shared corner" title="Wird geteilt"><Icon name="link" size={15} /></i>{/if}
+              </button>
             {/each}
             {#each unfinishedRows as row (row.key)}
-              <tr class="tmp">
-                <td class="c-name">
-                  <div class="cell">
-                    <FileIcon node={{ name: row.name, isDir: false, encrypted: row.encrypted }} /><span class="label">{row.name}<span class="ext">.tmp</span></span>
-                  </div>
-                </td>
-                <td colspan={Math.max(1, shownColumns.length)}>
-                  <div class="tmp-line">
-                    <progress max={row.size || 1} value={row.received}></progress>
-                    <span class="tmp-text" title={rowState(row)}>{rowState(row)}</span>
-                    {@render uploadActions(row)}
-                  </div>
-                </td>
-              </tr>
+              <div class="tile tmp" title={rowState(row)}>
+                <span class="media"><FileIcon node={{ name: row.name, isDir: false, encrypted: row.encrypted }} size={60} /></span>
+                <span class="caption">{row.name}<span class="ext">.tmp</span></span>
+                <progress max={row.size || 1} value={row.received}></progress>
+                {@render uploadActions(row)}
+              </div>
             {/each}
-          </tbody>
-        </table>
-      {:else}
-        <div class="grid">
-          {#each sorted as node (node.id)}
-            <button
-              id="item-{node.id}"
-              class="tile"
-              class:selected={selected.has(node.id)}
-              class:cut={clipboard.includes(node.id)}
-              draggable={canEdit}
-              onclick={(e) => clickItem(e, node)}
-              ondblclick={() => open(node)}
-              oncontextmenu={(e) => showMenu(e, node)}
-              ondragstart={(e) => onDragStart(e, node)}
-              ondragover={(e) => { if (node.isDir && !hasFiles(e)) e.preventDefault() }}
-              ondrop={(e) => dropOnFolder(e, node)}
-            >
-              <span class="media"><FileIcon {node} size={node.thumb ? 88 : 56} thumb /></span>
-              <span>{node.name}</span>
-              {#if node.shared}<i class="shared corner" title="Wird geteilt"><Icon name="link" size={14} /></i>{/if}
-            </button>
-          {/each}
-          {#each unfinishedRows as row (row.key)}
-            <div class="tile tmp" title={rowState(row)}>
-              <FileIcon node={{ name: row.name, isDir: false, encrypted: row.encrypted }} size={56} />
-              <span>{row.name}<span class="ext">.tmp</span></span>
-              <progress max={row.size || 1} value={row.received}></progress>
-              {@render uploadActions(row)}
-            </div>
-          {/each}
-        </div>
-      {/if}
+          </div>
+        {/if}
+      </div>
       {#if dragging}
-        <div class="dropzone"><Icon name="upload" size={28} /><p>Hier ablegen, {encrypt ? 'wird verschlüsselt' : 'wird NICHT verschlüsselt'}</p></div>
+        <div class="dropzone"><Icon name="upload" size={36} /><p>Hier ablegen, {encrypt ? 'wird verschlüsselt' : 'wird NICHT verschlüsselt'}</p></div>
       {/if}
     </main>
-  </div>
 
-  <footer class="bar status">
-    <span>{items.length} {items.length === 1 ? 'Element' : 'Elemente'}</span>
-    {#if selection.length}
-      <span>{selection.length} ausgewählt{totalSize ? `, ${formatSize(totalSize)}` : ''}</span>
-    {/if}
-    <span class="grow"></span>
-    {#if stats}
-      <span
-        class="stats"
-        title="Ordner: {stats.folders} · Verschlüsselt: {stats.encrypted} · Unverschlüsselt: {stats.plain} · Nicht geprüft: {stats.unverified} · Aktive Freigaben: {stats.shares} · Bei Telegram belegt: {formatSize(stats.stored)} · Papierkorb: {stats.trashFiles} Dateien, {formatSize(stats.trashSize)}"
-      >
-        <span>{stats.files} Dateien</span>
-        <span>{stats.segments} Segmente</span>
-        <span>{formatSize(stats.size)}</span>
-        <span>Freigaben: {stats.shares}</span>
-        <span>Papierkorb: {formatSize(stats.trashSize)}</span>
-        <span>Letzter Upload: {stats.lastUpload ? formatDate(stats.lastUpload) : 'noch keiner'}</span>
+    <footer class="status">
+      {#if mode !== 'shares' && mode !== 'logs'}
+        <span>{items.length} {items.length === 1 ? 'Element' : 'Elemente'}</span>
+      {/if}
+      {#if selection.length}
+        <span class="picked-count">{selection.length} ausgewählt{totalSize ? `, ${formatSize(totalSize)}` : ''}</span>
+      {/if}
+      <span class="grow"></span>
+      {#if stats}
+        <span
+          class="stats"
+          title="Ordner: {stats.folders} · Verschlüsselt: {stats.encrypted} · Unverschlüsselt: {stats.plain} · Nicht geprüft: {stats.unverified} · Aktive Freigaben: {stats.shares} · Bei Telegram belegt: {formatSize(stats.stored)} · Papierkorb: {stats.trashFiles} Dateien, {formatSize(stats.trashSize)}"
+        >
+          <span>{stats.files} Dateien</span>
+          <span>{formatSize(stats.size)}</span>
+          <span class="s3">{stats.segments} Segmente</span>
+          <span class="s2">Papierkorb: {formatSize(stats.trashSize)}</span>
+          <span class="s2">Letzter Upload: {stats.lastUpload ? formatDate(stats.lastUpload) : 'noch keiner'}</span>
+          <span class="s3">Freigaben: {stats.shares}</span>
+        </span>
         {#if stats.corrupted}<span class="alarm">{stats.corrupted} beschädigt</span>{/if}
-      </span>
-    {/if}
-    {#if stats?.speed}<SpeedControl speed={stats.speed} onchange={poll} onerror={(msg) => (error = msg)} />{/if}
-    <span class="tg" title={app.telegram?.user}>{pendingTotal ? `${pendingTotal} Übertragung${pendingTotal === 1 ? '' : 'en'} aktiv` : 'Alles synchron'}</span>
-  </footer>
+      {/if}
+      {#if stats?.speed}<SpeedControl speed={stats.speed} onchange={poll} onerror={(msg) => (error = msg)} />{/if}
+      <span class="sync" class:busy={pendingTotal} title={app.telegram?.user}>{pendingTotal ? `${pendingTotal} Übertragung${pendingTotal === 1 ? '' : 'en'} aktiv` : 'Alles synchron'}</span>
+    </footer>
+  </div>
 </div>
 
-<UploadPanel {verify} onverifychange={poll} />
+<UploadPanel {verify} onverifychange={poll} onerror={(msg) => (error = msg)} />
 
 {#if menu}
-  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_interactive_supports_focus -->
-  <div class="menu" role="menu" style="left:{menu.x}px;top:{menu.y}px" onclick={(e) => { if (menu.keep) e.stopPropagation() }}>
-    {#each menu.entries as entry, i (i)}
-      {#if entry.sep}
-        <hr />
-      {:else}
-        <button role="menuitem" class:danger={entry.danger} class:bold={entry.bold} onclick={entry.action}>
-          <span class="mi">
+  {#key menu}
+    <div class="menu" role="menu" tabindex="-1" use:placeMenu onclick={(e) => { if (menu.keep) e.stopPropagation() }} oncontextmenu={(e) => e.preventDefault()}>
+      {#if menu.title}<div class="menu-title">{menu.title}</div>{/if}
+      {#each menu.entries as entry, i (i)}
+        {#if entry.sep}
+          <hr />
+        {:else}
+          <button role={entry.checked ? 'menuitemcheckbox' : 'menuitem'} aria-checked={entry.checked?.()} class:danger={entry.danger} class:bold={entry.bold} onclick={entry.action}>
             {#if entry.checked}
-              {#if entry.checked()}<Icon name="check" />{/if}
-            {:else if entry.icon}
-              <Icon name={entry.icon} />
+              <span class="mi box" class:on={entry.checked()}>{#if entry.checked()}<Icon name="check" size={13} />{/if}</span>
+            {:else}
+              <span class="mi"><Icon name={entry.icon} /></span>
             {/if}
-          </span>{entry.label}
-        </button>
-      {/if}
-    {/each}
-  </div>
+            <span class="text">{entry.label}</span>
+            {#if entry.keys}<kbd>{entry.keys}</kbd>{/if}
+          </button>
+        {/if}
+      {/each}
+    </div>
+  {/key}
 {/if}
 
 {#if editing}
   {#key editing.id}
-    <Editor node={editing} onclose={() => (editing = null)} onsaved={() => load()} onopen={(n) => { load(); editing = n }} />
+    <Editor bind:this={editor} node={editing} onclose={() => (editing = null)} onsaved={() => load()} onopen={(n) => { load(); editing = n }} />
   {/key}
 {/if}
 
 {#if modal?.type === 'prompt'}
   <Dialog title={modal.title} onclose={() => (modal = null)}>
     <form class="form" onsubmit={(e) => { e.preventDefault(); submitModal(new FormData(e.target).get('value')) }}>
-      <label>{modal.label}<input name="value" value={modal.value} required autofocus onfocus={(e) => e.target.select()} /></label>
+      <!-- svelte-ignore a11y_autofocus -->
+      <label>{modal.label}<input name="value" value={modal.value} required autofocus autocomplete="off" onfocus={(e) => e.target.select()} /></label>
       {#if modal.error}<p class="err" role="alert">{modal.error}</p>{/if}
       <div class="actions">
         <button type="submit" class="primary" disabled={modal.busy}>OK</button>
@@ -1053,26 +1239,30 @@
     <p>{modal.text}</p>
     {#if modal.error}<p class="err" role="alert">{modal.error}</p>{/if}
     <div class="actions">
-      <button class="primary" disabled={modal.busy} onclick={() => submitModal()}>Löschen</button>
+      <button class={modal.danger ? 'destructive' : 'primary'} disabled={modal.busy} onclick={() => submitModal()}>{modal.ok}</button>
       <button class="secondary" onclick={() => (modal = null)}>Abbrechen</button>
-    </div>
-  </Dialog>
-{:else if modal?.type === 'conflict'}
-  <Dialog title="Datei existiert bereits" onclose={() => { modal.resolve('skip'); modal = null }}>
-    <p>„{modal.name}“ ist in diesem Ordner schon vorhanden. Die alte Version wandert beim Ersetzen in den Papierkorb.</p>
-    <div class="actions">
-      <button class="primary" onclick={() => { modal.resolve('replace'); modal = null }}>Ersetzen</button>
-      <button class="secondary" onclick={() => { modal.resolve('skip'); modal = null }}>Überspringen</button>
     </div>
   </Dialog>
 {:else if modal?.type === 'preview'}
   <Preview node={modal.node} onclose={() => (modal = null)} ondownload={() => download([modal.node])} />
 {:else if modal?.type === 'share'}
-  <ShareDialog node={modal.node} onclose={() => (modal = null)} />
+  <ShareDialog node={modal.node} onclose={shareClosed} />
 {:else if modal?.type === 'props'}
-  <Properties node={modal.node} onclose={() => (modal = null)} onchange={load} />
+  <Properties node={modal.node} onclose={() => (modal = null)} onchange={refreshAll} />
 {:else if modal?.type === 'settings'}
   <Settings {app} onclose={() => (modal = null)} />
+{/if}
+
+{#if conflict}
+  {#key conflict}
+    <Dialog title="Datei existiert bereits" onclose={() => answerConflict('skip')}>
+      <p>„{conflict.name}“ ist in diesem Ordner schon vorhanden. Die alte Version wandert beim Ersetzen in den Papierkorb.</p>
+      <div class="actions">
+        <button class="primary" onclick={() => answerConflict('replace')}>Ersetzen</button>
+        <button class="secondary" onclick={() => answerConflict('skip')}>Überspringen</button>
+      </div>
+    </Dialog>
+  {/key}
 {/if}
 
 <style>
@@ -1080,92 +1270,204 @@
     height: 100vh;
     height: 100dvh;
     display: flex;
-    flex-direction: column;
-    background: var(--surface-2);
-  }
-  .bar {
-    display: flex;
-    align-items: center;
-    gap: 2px;
-    padding: 0 8px;
-    flex: none;
-  }
-  .toolbar {
-    height: 48px;
-    background: var(--surface);
-    border-bottom: 1px solid var(--line);
-    overflow-x: auto;
-  }
-  .tool {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    height: 34px;
-    padding: 0 9px;
-    border: 0;
-    border-radius: 4px;
-    background: none;
-    cursor: pointer;
-    white-space: nowrap;
-    flex: none;
-  }
-  .tool:hover:not(:disabled) {
-    background: var(--hover);
-  }
-  .tool:disabled {
-    opacity: 0.38;
-    cursor: default;
-  }
-  .tool.mode {
-    color: var(--accent);
-    font-weight: 600;
-  }
-  .tool.mode.plain {
-    color: var(--warning-text);
-  }
-  .sep {
-    width: 1px;
-    height: 22px;
-    background: var(--line-strong);
-    margin: 0 6px;
-    flex: none;
+    /* On phones anything wider than the screen would shift menus and dialogs. */
+    overflow: hidden;
+    background: var(--bg);
   }
   .grow {
     flex: 1;
   }
-  .split {
-    position: static;
-  }
   .only-narrow {
-    display: none;
+    display: none !important;
+  }
+
+  /* Sidebar */
+  .nav {
+    width: 264px;
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    padding: 0 12px 12px;
+    background: var(--surface);
+    border-right: 1px solid var(--line-strong);
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 60px;
+    padding: 0 6px;
+    flex: none;
+  }
+  .brand strong {
+    flex: 1;
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .nav h2 {
+    margin: 0;
+    padding: 6px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+  }
+  .tree {
+    flex: 1;
+    overflow: auto;
+    min-height: 60px;
+  }
+  .links {
+    padding-top: 6px;
+    margin-top: 6px;
+    border-top: 1px solid var(--line);
+    display: grid;
+    gap: 2px;
+    flex: none;
+  }
+  .link {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    height: 36px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: var(--radius);
+    background: none;
+    text-align: left;
+    cursor: pointer;
+  }
+  .link > :global(svg) {
+    color: var(--muted);
+    flex: none;
+  }
+  .link span {
+    flex: 1;
+  }
+  .link:hover {
+    background: var(--hover);
+  }
+  .link.active {
+    background: var(--accent);
+    color: var(--on-accent);
+    font-weight: 600;
+  }
+  .link.active > :global(svg) {
+    color: inherit;
+  }
+  .count {
+    min-width: 24px;
+    padding: 1px 7px;
+    border-radius: 99px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 12px;
+    font-weight: 600;
+    text-align: center;
+  }
+  .account {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin-top: 10px;
+    padding: 10px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-l);
+    background: var(--surface-2);
+    flex: none;
+  }
+  .who {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .who i {
+    display: grid;
+    place-items: center;
+    width: 34px;
+    height: 34px;
+    flex: none;
+    border-radius: 50%;
+    background: var(--accent);
+    color: var(--on-accent);
+    font-style: normal;
+    font-weight: 700;
+  }
+  .who div {
+    display: grid;
+    min-width: 0;
+    line-height: 1.3;
+  }
+  .who strong,
+  .who small {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .who small {
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .account button {
+    height: 34px;
+    padding: 0 6px;
+    gap: 6px;
+    font-size: 13px;
+  }
+  .scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 35;
+    border: 0;
+    background: rgb(8 16 28 / 0.5);
+  }
+
+  /* Path, search and actions */
+  .main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    container: main / inline-size;
   }
   .address {
-    height: 44px;
-    gap: 4px;
-    background: var(--surface);
-    border-bottom: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 11px 14px 0;
+    flex: none;
+  }
+  .steps {
+    display: flex;
+    flex: none;
   }
   .crumbs {
     flex: 1;
     min-width: 0;
-    height: 32px;
+    height: var(--control);
     display: flex;
     align-items: center;
     gap: 2px;
     padding: 0 6px;
-    margin: 0 4px;
-    border: 1px solid var(--line);
-    border-radius: 4px;
-    background: var(--surface-2);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius);
+    background: var(--surface);
     color: var(--muted);
     overflow: hidden;
+  }
+  .crumbs > :global(svg) {
+    flex: none;
   }
   .crumb {
     border: 0;
     background: none;
-    color: var(--text);
-    padding: 2px 6px;
-    border-radius: 3px;
+    color: var(--muted);
+    padding: 3px 8px;
+    border-radius: var(--radius-s);
     cursor: pointer;
     white-space: nowrap;
     overflow: hidden;
@@ -1174,139 +1476,254 @@
   }
   button.crumb:hover {
     background: var(--hover);
+    color: var(--text);
+  }
+  .crumb.here,
+  .crumb.static {
+    color: var(--text);
+    font-weight: 600;
+  }
+  .crumb.here {
+    flex-shrink: 0.3;
   }
   .crumb.static {
     cursor: default;
   }
   .search {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    width: 220px;
-    height: 32px;
-    padding: 0 10px;
-    border: 1px solid var(--line);
-    border-radius: 4px;
-    background: var(--surface-2);
-    color: var(--muted);
+    position: relative;
+    width: 240px;
     flex: none;
+    color: var(--muted);
+  }
+  .search > :global(svg) {
+    position: absolute;
+    left: 12px;
+    top: 50%;
+    transform: translateY(-50%);
+    pointer-events: none;
   }
   .search input {
-    border: 0;
-    background: none;
-    height: 100%;
-    padding: 0;
     width: 100%;
+    padding-left: 36px;
     color: var(--text);
-    outline: none;
   }
-  .shared-banner {
+  .toolbar {
     display: flex;
     align-items: center;
-    flex-wrap: wrap;
     gap: 8px;
-    padding: 8px 14px;
-    background: var(--selected);
-    color: var(--text);
+    padding: 10px 14px 12px;
     flex: none;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .toolbar::-webkit-scrollbar {
+    display: none;
+  }
+  .toolbar button {
+    flex: none;
+  }
+  .toolbar .primary,
+  .toolbar .secondary {
+    padding: 0 13px;
+  }
+  .create {
+    display: flex;
+    gap: 8px;
+  }
+  .mode[aria-pressed='true'] {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .mode.plain {
+    border-color: var(--warning);
+    background: color-mix(in srgb, var(--warning) 16%, var(--surface));
+    color: var(--warning-text);
+  }
+  .warnish:not(:disabled) {
+    color: var(--danger);
+  }
+  .group {
+    display: inline-flex;
+    flex: none;
+    height: var(--control);
+    border: 1px solid var(--control-line);
+    border-radius: var(--radius);
+    background: var(--surface);
+    box-shadow: var(--shadow-sm);
+    overflow: hidden;
+  }
+  .group button {
+    display: grid;
+    place-items: center;
+    width: 38px;
+    padding: 0;
+    border: 0;
+    border-left: 1px solid var(--line);
+    background: none;
+    cursor: pointer;
+  }
+  .group button:first-child {
+    border-left: 0;
+  }
+  .group button:hover:not(:disabled, .on) {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .group button:focus-visible {
+    outline-offset: -3px;
+    border-radius: var(--radius);
+  }
+  .group button:disabled {
+    color: color-mix(in srgb, var(--muted) 55%, transparent);
+    cursor: default;
+  }
+  .group button.on {
+    background: var(--accent);
+    color: var(--on-accent);
+  }
+  .group button.danger:not(:disabled) {
+    color: var(--danger);
+  }
+  .shared-banner,
+  .error {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 0 14px 10px;
+    padding: 6px 8px 6px 16px;
+    border: 1px solid var(--selected-line);
+    border-radius: var(--radius);
+    background: var(--selected);
+    flex: none;
+  }
+  .address + .error {
+    margin-top: 10px;
+  }
+  .shared-banner {
+    flex-wrap: wrap;
   }
   .shared-banner span {
     flex: 1 1 200px;
   }
   .error {
-    display: flex;
-    align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 2px 8px 2px 14px;
-    background: color-mix(in srgb, var(--danger) 14%, var(--surface));
-    color: var(--text);
-    flex: none;
+    border-color: var(--danger);
+    background: color-mix(in srgb, var(--danger) 12%, var(--surface));
   }
-  .body {
-    flex: 1;
-    min-height: 0;
-    display: flex;
-    position: relative;
-  }
-  .nav {
-    width: 240px;
-    flex: none;
-    display: flex;
-    flex-direction: column;
-    background: var(--surface-2);
-    border-right: 1px solid var(--line);
-    padding: 6px;
-    min-height: 0;
-  }
-  .tree {
-    flex: 1;
-    overflow: auto;
-    min-height: 0;
-  }
-  .links {
-    border-top: 1px solid var(--line);
-    padding-top: 6px;
-    margin-top: 6px;
-  }
-  .links button {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    width: 100%;
-    height: 30px;
-    padding: 0 10px;
-    border: 0;
-    border-radius: 4px;
-    background: none;
-    cursor: pointer;
-  }
-  .links button:hover {
-    background: var(--hover);
-  }
-  .links button.active {
-    background: var(--selected);
-  }
+
+  /* Files */
   .pane {
     flex: 1;
-    min-width: 0;
-    overflow: auto;
+    min-height: 0;
     position: relative;
+    margin: 0 14px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-l);
     background: var(--surface);
+    overflow: hidden;
+  }
+  .address + .pane {
+    margin-top: 12px;
+  }
+  .scroll {
+    height: 100%;
+    overflow: auto;
   }
   table {
     width: 100%;
-    border-collapse: collapse;
+    border-collapse: separate;
+    border-spacing: 0;
     table-layout: fixed;
   }
   th {
     position: sticky;
     top: 0;
     z-index: 1;
-    background: var(--surface);
-    border-bottom: 1px solid var(--line);
+    background: var(--surface-2);
+    border-bottom: 1px solid var(--line-strong);
     text-align: left;
-    font-weight: 400;
+    font-weight: 600;
     color: var(--muted);
     padding: 0;
+  }
+  th button {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    width: 100%;
+    height: 38px;
+    padding: 0 12px;
+    border: 0;
+    background: none;
+    color: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+  th button span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  th button:hover {
+    color: var(--text);
+    background: var(--hover);
+  }
+  th button:focus-visible {
+    outline-offset: -3px;
+  }
+  th:first-child button {
+    padding-left: 18px;
+  }
+  th.right button {
+    justify-content: flex-end;
+  }
+  .arrow {
+    display: inline-flex;
+    flex: none;
+    color: var(--accent);
+  }
+  .arrow.desc {
+    transform: rotate(180deg);
   }
   .grip {
     position: absolute;
     top: 0;
-    right: -3px;
-    width: 7px;
+    right: -4px;
+    width: 9px;
     height: 100%;
     cursor: col-resize;
     z-index: 2;
     touch-action: none;
   }
+  .grip::after {
+    content: '';
+    position: absolute;
+    inset: 10px 4px;
+    background: var(--line-strong);
+  }
+  .grip:hover::after {
+    inset: 4px 3px;
+    background: var(--accent);
+  }
   /* The last handle would otherwise stick out and cause a scrollbar. */
   th:last-child .grip {
     right: 0;
   }
-  th.right button,
+  td {
+    height: 42px;
+    padding: 0 12px;
+    border-bottom: 1px solid var(--line);
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
   td.right {
     text-align: right;
+    font-variant-numeric: tabular-nums;
   }
   td.mono {
     font: 12px Consolas, 'Cascadia Mono', monospace;
@@ -1315,53 +1732,8 @@
     color: var(--danger);
     font-weight: 600;
   }
-  .shared {
-    display: inline-flex;
-    flex: none;
-    color: var(--accent);
-    font-style: normal;
-  }
-  .shared.corner {
-    position: absolute;
-    top: 6px;
-    right: 6px;
-  }
-  .stats {
-    display: flex;
-    gap: 14px;
-    min-width: 0;
-    overflow: hidden;
-    white-space: nowrap;
-  }
-  .alarm {
-    color: var(--danger);
-    font-weight: 600;
-  }
-  th button {
-    width: 100%;
-    height: 30px;
-    padding: 0 10px;
-    border: 0;
-    border-right: 1px solid var(--line);
-    background: none;
-    color: inherit;
-    text-align: left;
-    cursor: pointer;
-    white-space: nowrap;
-    overflow: hidden;
-  }
-  th button:hover {
-    background: var(--hover);
-  }
-  td {
-    height: 30px;
-    padding: 0 10px;
-    color: var(--muted);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
   td.c-name {
+    padding-left: 18px;
     color: var(--text);
   }
   tr {
@@ -1374,6 +1746,13 @@
   tbody tr.selected:hover {
     background: var(--selected);
   }
+  tr.selected td {
+    border-bottom-color: var(--selected-line);
+    color: var(--text);
+  }
+  tr.selected td.c-name {
+    box-shadow: inset 4px 0 0 var(--accent);
+  }
   tr.cut,
   .tile.cut {
     opacity: 0.5;
@@ -1381,18 +1760,32 @@
   .cell {
     display: flex;
     align-items: center;
-    gap: 9px;
+    gap: 12px;
     min-width: 0;
   }
   .label {
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  .shared {
+    display: inline-flex;
+    flex: none;
+    color: var(--accent);
+    font-style: normal;
+  }
+  .shared.corner {
+    position: absolute;
+    top: 7px;
+    right: 7px;
+    padding: 4px;
+    border-radius: 50%;
+    background: var(--accent-soft);
+  }
   .grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(116px, 1fr));
-    gap: 4px;
-    padding: 10px;
+    grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+    gap: 8px;
+    padding: 14px;
     align-content: start;
     min-height: 100%;
   }
@@ -1401,10 +1794,10 @@
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 6px;
-    padding: 12px 6px 8px;
+    gap: 8px;
+    padding: 12px 8px 10px;
     border: 1px solid transparent;
-    border-radius: 4px;
+    border-radius: var(--radius-l);
     background: none;
     cursor: default;
     min-width: 0;
@@ -1415,15 +1808,17 @@
     justify-content: center;
     width: 88px;
     height: 88px;
+    flex: none;
   }
   .tile:hover {
     background: var(--hover);
+    border-color: var(--line-strong);
   }
   .tile.selected {
     background: var(--selected);
-    border-color: var(--selected-line);
+    border-color: var(--accent);
   }
-  .tile span {
+  .caption {
     max-width: 100%;
     overflow: hidden;
     display: -webkit-box;
@@ -1431,6 +1826,7 @@
     line-clamp: 2;
     -webkit-box-orient: vertical;
     overflow-wrap: anywhere;
+    text-align: center;
   }
   .empty {
     height: 100%;
@@ -1439,38 +1835,38 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 4px;
+    gap: 6px;
+    padding: 16px;
+    text-align: center;
     color: var(--muted);
+    /* Clicks and right clicks belong to the pane behind. */
+    pointer-events: none;
   }
   .empty p {
-    margin: 0;
+    margin: 4px 0 0;
+    color: var(--text);
+    font-size: 16px;
+    font-weight: 600;
   }
   .dropzone {
     position: absolute;
     inset: 8px;
+    z-index: 3;
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 6px;
+    gap: 8px;
     border: 2px dashed var(--accent);
-    border-radius: 8px;
-    background: color-mix(in srgb, var(--surface) 86%, transparent);
+    border-radius: var(--radius);
+    background: color-mix(in srgb, var(--accent-soft) 92%, transparent);
     color: var(--accent);
     pointer-events: none;
   }
   .dropzone p {
     margin: 0;
+    font-size: 16px;
     font-weight: 600;
-  }
-  .status {
-    height: 26px;
-    gap: 16px;
-    font-size: 12px;
-    color: var(--muted);
-    background: var(--surface);
-    border-top: 1px solid var(--line);
-    padding: 0 12px;
   }
   .tmp {
     color: var(--muted);
@@ -1480,9 +1876,7 @@
   }
   .tmp progress {
     width: 120px;
-    height: 6px;
     flex: none;
-    accent-color: var(--accent);
   }
   .tile.tmp progress {
     width: 100%;
@@ -1497,215 +1891,337 @@
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
-    white-space: nowrap;
   }
   .tmp-actions {
     display: inline-flex;
     flex-wrap: wrap;
+    justify-content: center;
     gap: 6px;
     flex: none;
   }
-  .tmp-actions button {
-    height: 26px;
-    padding: 0 8px;
+  .cell .tmp-actions {
+    margin-left: auto;
+    flex-wrap: nowrap;
   }
+  .tmp-actions button {
+    height: 30px;
+    padding: 0 10px;
+    font-size: 13px;
+  }
+
+  /* Status */
+  .status {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    height: 38px;
+    padding: 0 18px;
+    font-size: 12.5px;
+    color: var(--muted);
+    white-space: nowrap;
+    flex: none;
+  }
+  .picked-count {
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .stats {
+    display: flex;
+    gap: 16px;
+    min-width: 0;
+    overflow: hidden;
+  }
+  .alarm {
+    color: var(--danger);
+    font-weight: 600;
+  }
+  .sync {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .sync::before {
+    content: '';
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #2f9e62;
+  }
+  .sync.busy::before {
+    background: var(--accent);
+    animation: pulse 1.4s ease-in-out infinite;
+  }
+  @keyframes pulse {
+    50% {
+      opacity: 0.3;
+    }
+  }
+
+  /* Menus */
   .menu {
     position: fixed;
     z-index: 50;
-    width: 250px;
-    padding: 4px;
+    min-width: 230px;
+    max-width: min(320px, calc(100vw - 16px));
+    max-height: calc(100vh - 16px);
+    max-height: calc(100dvh - 16px);
+    overflow: auto;
+    padding: 6px;
     background: var(--surface);
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    box-shadow: var(--shadow);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-l);
+    box-shadow: var(--shadow-lg);
+    outline: none;
   }
-  .menu.drop {
-    top: 44px;
-    width: 190px;
+  .menu-title {
+    padding: 6px 10px 8px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .menu button {
     display: flex;
     align-items: center;
+    gap: 12px;
     width: 100%;
-    height: 32px;
-    padding: 0 8px;
+    height: 36px;
+    padding: 0 10px;
     border: 0;
-    border-radius: 4px;
+    border-radius: var(--radius);
     background: none;
     text-align: left;
+    white-space: nowrap;
     cursor: pointer;
   }
-  .menu button:hover {
-    background: var(--hover);
+  .menu button:hover,
+  .menu button:focus-visible {
+    background: var(--accent-soft);
+    outline: none;
   }
   .menu button.danger {
     color: var(--danger);
   }
+  .menu button.danger:hover,
+  .menu button.danger:focus-visible {
+    background: color-mix(in srgb, var(--danger) 13%, var(--surface));
+  }
   .menu button.bold {
-    font-weight: 600;
+    font-weight: 650;
+  }
+  .menu .text {
+    flex: 1;
+  }
+  .menu kbd {
+    font: inherit;
+    font-size: 12px;
+    font-weight: 400;
+    color: var(--muted);
   }
   .mi {
-    width: 26px;
     display: inline-flex;
     flex: none;
+    color: var(--muted);
+  }
+  .danger .mi {
+    color: inherit;
+  }
+  .mi.box {
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    border: 1px solid var(--control-line);
+    border-radius: 5px;
+    background: var(--field);
+  }
+  .mi.box.on {
+    border-color: var(--accent);
+    background: var(--accent);
+    color: var(--on-accent);
   }
   .menu hr {
     border: 0;
     border-top: 1px solid var(--line);
-    margin: 4px -4px;
+    margin: 6px 4px;
   }
+
   .form label {
     display: block;
+    font-weight: 600;
   }
   .form input {
     display: block;
     width: 100%;
-    margin-top: 4px;
+    margin-top: 6px;
+    font-weight: 400;
   }
   .actions {
     display: flex;
     gap: 8px;
     justify-content: flex-end;
-    margin-top: 16px;
+    margin-top: 20px;
   }
   .err {
     color: var(--danger);
     margin: 10px 0 0;
   }
-  @media (max-width: 1050px) {
-    .tool.mode span,
-    .tool:not(.mode) span {
+
+  @container main (max-width: 1240px) {
+    .check span,
+    .s3 {
+      display: none;
+    }
+  }
+  @container main (max-width: 1100px) {
+    .toolbar:not(.bin) :is(.text-doc, .cols) span,
+    .s2 {
       display: none;
     }
     .search {
-      width: 150px;
+      width: 190px;
+    }
+  }
+  @container main (max-width: 940px) {
+    .toolbar:not(.bin) .secondary:not(.mode) span {
+      display: none;
+    }
+  }
+  @container main (max-width: 840px) {
+    .toolbar:not(.bin) .secondary span {
+      display: none;
+    }
+  }
+  @container main (max-width: 640px) {
+    .toolbar .secondary span {
+      display: none;
+    }
+    .stats,
+    .picked-count ~ .sync {
+      display: none;
     }
   }
   @media (max-width: 760px) {
     .only-narrow {
-      display: inline-grid;
+      display: inline-grid !important;
     }
     .nav {
-      position: absolute;
+      position: fixed;
       inset: 0 auto 0 0;
-      z-index: 20;
+      z-index: 40;
+      width: min(310px, 86vw);
+      border-radius: 0 var(--radius-l) var(--radius-l) 0;
       box-shadow: var(--shadow-lg);
+      overflow-y: auto;
       transform: translateX(-105%);
       visibility: hidden;
-      transition: transform 0.12s;
+      transition:
+        transform 0.16s ease-out,
+        visibility 0.16s;
     }
     .nav.open {
       transform: none;
       visibility: visible;
     }
-    .stats span:nth-child(n + 4) {
-      display: none;
+    .tree {
+      min-height: 140px;
+    }
+    .address {
+      flex-wrap: wrap;
+      padding: 8px 8px 0;
+      gap: 6px;
+    }
+    .crumbs {
+      order: 1;
+      flex: 1 1 100%;
     }
     .search {
-      width: 42px;
-      padding: 0 13px;
-      overflow: hidden;
+      flex: 1;
+      width: auto;
+      min-width: 0;
     }
-    .search:focus-within {
-      width: 150px;
+    .toolbar {
+      padding: 8px;
     }
-    .stats {
-      display: none;
+    /* With a selection its actions take the place of the ones for new files. */
+    .toolbar.picked .create,
+    .toolbar.picked .check,
+    .toolbar:not(.picked) .unpick,
+    .toolbar:not(.picked) .selection button:disabled,
+    .toolbar:not(.picked) .selection:not(:has(button:enabled)) {
+      display: none !important;
     }
-    .status > :global(*) {
-      white-space: nowrap;
+    .toolbar .unpick {
+      display: inline-flex !important;
+    }
+    .pane {
+      margin: 0 8px;
+      border-radius: var(--radius);
+    }
+    .address + .pane {
+      margin-top: 8px;
+    }
+    .shared-banner,
+    .error {
+      margin: 0 8px 8px;
+    }
+    .status {
+      gap: 10px;
+      padding: 0 12px;
+    }
+    td.c-name,
+    th:first-child button {
+      padding-left: 12px;
     }
   }
   /* Phones and tablets: finger-sized targets and larger text. */
   @media (pointer: coarse) {
-    .toolbar {
-      height: 58px;
-      scrollbar-width: none;
-    }
-    .toolbar::-webkit-scrollbar {
-      display: none;
-    }
-    .tool {
-      height: 46px;
-      min-width: 46px;
-      padding: 0 12px;
-      justify-content: center;
-    }
-    .tool :global(svg),
-    .address :global(button.icon svg) {
-      width: 22px;
-      height: 22px;
-    }
-    .address {
-      height: 58px;
-    }
-    .address :global(button.icon) {
-      width: 44px;
-      height: 44px;
-    }
-    .crumbs,
-    .search {
-      height: 44px;
-    }
-    .crumb {
-      padding: 6px 8px;
-    }
-    .search {
-      width: 48px;
-      padding: 0 16px;
-    }
-    .search:focus-within {
-      width: 170px;
-    }
-    .search :global(svg) {
-      width: 18px;
-      height: 18px;
-      flex: none;
-    }
-    .nav {
-      width: min(300px, 85vw);
-    }
-    .links button {
-      height: 50px;
+    .link {
+      height: 48px;
       gap: 14px;
-      font-size: 16px;
     }
-    .links :global(svg) {
-      width: 20px;
-      height: 20px;
+    .account button {
+      height: 44px;
+      font-size: 15px;
+    }
+    .toolbar .secondary,
+    .toolbar .primary {
+      min-width: 46px;
+    }
+    .group button {
+      width: 46px;
     }
     th button {
       height: 42px;
     }
     td {
-      height: 54px;
-    }
-    .cell {
-      gap: 12px;
+      height: 56px;
     }
     .grid {
       grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
     }
     .status {
-      height: 36px;
+      height: 44px;
       font-size: 13px;
     }
-    .menu {
-      width: min(300px, calc(100vw - 16px));
-    }
-    .menu.drop {
-      top: 58px;
-    }
     .menu button {
-      height: 50px;
-      font-size: 16px;
+      height: 48px;
+    }
+    .menu kbd {
+      display: none;
     }
     .tmp-actions button {
-      height: 38px;
-      padding: 0 12px;
+      height: 40px;
     }
-    .shared-banner {
-      padding: 10px 14px;
+  }
+  /* On a phone a menu is a sheet at the bottom, within reach of the thumb. */
+  @media (pointer: coarse) and (max-width: 760px) {
+    .menu {
+      inset: auto 8px 8px !important;
+      max-width: none;
+      box-shadow: 0 0 0 100vmax rgb(8 16 28 / 0.45);
     }
   }
 </style>
