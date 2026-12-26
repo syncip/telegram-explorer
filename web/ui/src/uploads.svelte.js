@@ -61,6 +61,7 @@ async function sendChunks(item, id, start) {
       item.error = ''
       if (res.node) return res.node
     } catch (err) {
+      if (item.state === 'canceled') return
       // Network trouble is expected on large uploads: ask where the server
       // stands and carry on from there.
       if (++failures > RETRY_LIMIT || (err.status && err.status !== 409 && err.status < 500)) throw err
@@ -103,17 +104,24 @@ async function run(item) {
         }
         id = (await post('/uploads', { ...body, overwrite: true })).id
       }
+      // Canceled while the server was still creating it.
+      if (item.state === 'canceled') {
+        await api(`/uploads/${id}`, { method: 'DELETE' }).catch(() => {})
+        return
+      }
       storage((s) => s.setItem(key, id))
     }
     item.id = id
     item.sent = start
     const node = await sendChunks(item, id, start)
     storage((s) => s.removeItem(key))
-    if (item.state === 'canceled') return
+    if (item.state === 'canceled' || !node) return
     item.nodeId = node.id
     item.state = 'server'
     uploads.onDone?.()
   } catch (err) {
+    // The chunk under way fails once the upload is gone, that is no error.
+    if (item.state === 'canceled') return
     item.state = 'error'
     item.error = err.message
   }

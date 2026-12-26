@@ -1,6 +1,7 @@
 <script>
   import { copyText, post } from './api.js'
   import Dialog from './Dialog.svelte'
+  import Icon from './Icon.svelte'
   import Lifetime from './Lifetime.svelte'
 
   let { node, onclose } = $props()
@@ -12,16 +13,19 @@
   let link = $state('')
   let error = $state('')
   let copied = $state(false)
+  let busy = $state(false)
 
   async function create(e) {
     e.preventDefault()
     error = ''
+    busy = true
     try {
       const res = await post('/shares', { nodeId: node.id, password, expiresMinutes: unit * Number(amount), maxDownloads: Number(maxDownloads) })
       link = `${location.origin}/s/${res.token}`
     } catch (err) {
       error = err.message
     }
+    busy = false
   }
 
   async function copy() {
@@ -39,9 +43,10 @@
     <p>{node.isDir ? 'Der Link ist bereit. Wer ihn hat, kann den Ordner entschlüsselt als ZIP laden.' : maxDownloads > 0 ? 'Der Link ist bereit. Er führt zu einer Seite mit Download-Knopf, damit Link-Vorschauen das Limit nicht verbrauchen.' : 'Der Link ist bereit. Bilder, Videos und PDFs öffnen sich direkt, andere Dateien starten als Download.'}</p>
     <input readonly value={link} aria-label="Freigabelink" onfocus={(e) => e.target.select()} />
     <div class="actions">
-      <button class="primary" onclick={copy}>{copied ? 'Kopiert' : 'Link kopieren'}</button>
+      <button class="primary" onclick={copy}><Icon name={copied ? 'check' : 'copy'} size={16} />{copied ? 'Kopiert' : 'Link kopieren'}</button>
       <button class="secondary" onclick={onclose}>Fertig</button>
     </div>
+    {#if error}<p class="err" role="alert">{error}</p>{/if}
   {:else}
     <form onsubmit={create}>
       <Lifetime bind:amount bind:unit />
@@ -50,7 +55,7 @@
       {#if maxDownloads > 0}<p class="note">Links mit Limit können abgebrochene Downloads nicht fortsetzen.</p>{/if}
       {#if error}<p class="err" role="alert">{error}</p>{/if}
       <div class="actions">
-        <button class="primary">Link erstellen</button>
+        <button class="primary" disabled={busy}>Link erstellen</button>
         <button type="button" class="secondary" onclick={onclose}>Abbrechen</button>
       </div>
     </form>
@@ -60,14 +65,21 @@
 <style>
   label {
     display: grid;
-    gap: 4px;
-    margin-bottom: 12px;
+    gap: 6px;
+    margin-bottom: 16px;
+    font-weight: 600;
+  }
+  label input {
+    font-weight: 400;
+  }
+  p {
+    margin: 0 0 14px;
   }
   input[readonly] {
     width: 100%;
   }
-  p {
-    margin: 0 0 12px;
+  .actions + .err {
+    margin-top: 14px;
   }
   .note {
     color: var(--muted);
@@ -79,6 +91,6 @@
     display: flex;
     gap: 8px;
     justify-content: flex-end;
-    margin-top: 16px;
+    margin-top: 20px;
   }
 </style>

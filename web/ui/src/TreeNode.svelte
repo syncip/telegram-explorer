@@ -1,5 +1,5 @@
 <script>
-  import { api } from './api.js'
+  import { api, compareNames } from './api.js'
   import FileIcon from './FileIcon.svelte'
   import Icon from './Icon.svelte'
   import TreeNode from './TreeNode.svelte'
@@ -12,7 +12,7 @@
 
   async function load() {
     const list = await api(`/nodes/${node.id}/children`)
-    children = list.filter((n) => n.isDir)
+    children = list.filter((n) => n.isDir).sort((a, b) => compareNames(a.name, b.name)).sort((a, b) => compareNames(a.name, b.name))
   }
 
   $effect(() => {
@@ -50,11 +50,11 @@
   {ondrop}
 >
   <button class="twist" class:open aria-label={open ? 'Zuklappen' : 'Aufklappen'} onclick={() => (open = !open)}>
-    <Icon name="chevron" size={11} />
+    <Icon name="chevron" size={14} />
   </button>
   <button class="name" onclick={() => onnavigate(node.id)}>
-    <FileIcon {node} size={18} {open} />
-    <span>{label ?? node.name}</span>
+    <FileIcon {node} size={20} {open} />
+    <span title={label ?? node.name}>{label ?? node.name}</span>
   </button>
 </div>
 {#if open && children}
@@ -67,8 +67,8 @@
   .row {
     display: flex;
     align-items: center;
-    height: 30px;
-    border-radius: 4px;
+    height: 34px;
+    border-radius: var(--radius);
     margin: 1px 0;
   }
   .row:hover {
@@ -76,6 +76,7 @@
   }
   .row.active {
     background: var(--selected);
+    font-weight: 600;
   }
   .row.over {
     outline: 2px solid var(--accent);
@@ -89,13 +90,17 @@
     cursor: pointer;
   }
   .twist {
-    width: 20px;
-    height: 26px;
+    width: 24px;
+    height: 28px;
     display: grid;
     place-items: center;
     flex: none;
     color: var(--muted);
     padding: 0;
+    border-radius: var(--radius-s);
+  }
+  .twist:hover {
+    color: var(--text);
   }
   .twist :global(svg) {
     transition: transform 0.1s;
@@ -106,12 +111,16 @@
   .name {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 9px;
     flex: 1;
     min-width: 0;
     text-align: left;
     height: 100%;
-    padding: 0 6px 0 0;
+    padding: 0 8px 0 0;
+    border-radius: var(--radius);
+  }
+  .name:focus-visible {
+    outline-offset: -2px;
   }
   .name span {
     white-space: nowrap;
@@ -123,7 +132,7 @@
       height: 46px;
     }
     .twist {
-      width: 36px;
+      width: 38px;
       height: 44px;
     }
   }

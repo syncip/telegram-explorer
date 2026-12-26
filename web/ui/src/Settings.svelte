@@ -1,11 +1,13 @@
 <script>
   import { api, copyText, formatSize, post } from './api.js'
   import Dialog from './Dialog.svelte'
+  import Icon from './Icon.svelte'
   import { getTheme, setTheme } from './theme.js'
 
   let { app, onclose } = $props()
 
   let info = $state(null)
+  let content = $state()
   let current = $state('')
   let next = $state('')
   let target = $state('password')
@@ -33,6 +35,11 @@
   let autoLock = $state(0)
   let autoVerify = $state(7)
 
+  const THEMES = [
+    ['auto', 'Wie das System'],
+    ['light', 'Hell'],
+    ['dark', 'Dunkel'],
+  ]
   const LOCK_TIMES = [
     [0, 'Nie'],
     [15, 'Nach 15 Minuten'],
@@ -59,15 +66,16 @@
   }
 
   const TABS = [
-    { id: 'general', label: 'Allgemein' },
-    { id: 'storage', label: 'Speicher' },
-    { id: 'security', label: 'Sicherheit' },
-    { id: 'access', label: 'Zugänge' },
+    { id: 'general', label: 'Allgemein', icon: 'settings' },
+    { id: 'storage', label: 'Speicher', icon: 'storage' },
+    { id: 'security', label: 'Sicherheit', icon: 'shield' },
+    { id: 'access', label: 'Zugänge', icon: 'link' },
   ]
 
   function show(id) {
     tab = id
     message = error = ''
+    content?.scrollTo(0, 0)
   }
 
   const BLOCK_SIZES = [128, 256, 512, 1024, 2000]
@@ -130,7 +138,9 @@
       error = err.message
     }
     botBusy = false
-    bots = await api('/settings/bots')
+    try {
+      bots = await api('/settings/bots')
+    } catch {}
   }
   const createBot = () => botAction(() => post('/settings/bots'))
   function addBot(e) {
@@ -146,7 +156,7 @@
   }
 
   $effect(() => {
-    load()
+    load().catch((err) => (error = err.message))
   })
 
   async function run(fn, success) {
@@ -207,8 +217,10 @@
   const saveAutoLock = () => run(() => post('/settings/autolock', { minutes: Number(autoLock) }), 'Automatisches Sperren gespeichert.')
   const saveAutoVerify = () => run(() => post('/settings/autoverify', { days: Number(autoVerify) }), 'Regelmäßige Prüfung gespeichert.')
   const saveNotify = (e) => {
-    const on = e.currentTarget.checked
-    run(() => post('/settings/notify', { on }), on ? 'Benachrichtigungen sind an.' : 'Benachrichtigungen sind aus.')
+    const box = e.currentTarget
+    const on = box.checked
+    // After a failure the box goes back to what the server has.
+    run(() => post('/settings/notify', { on }), on ? 'Benachrichtigungen sind an.' : 'Benachrichtigungen sind aus.').then(() => (box.checked = info.notify))
   }
   const testNotify = () => run(() => post('/settings/notify/test'), 'Gesendet. Die Erinnerung kommt in etwa 30 Sekunden bei Telegram an.')
   function newCert() {
@@ -223,290 +235,346 @@
   }
 </script>
 
-<Dialog title="Einstellungen" {onclose}>
-  {#if info}
+<Dialog title="Einstellungen" size="large" {onclose}>
+  <div class="layout">
     <div class="tabs" role="tablist" aria-label="Bereiche">
       {#each TABS as t (t.id)}
-        <button role="tab" aria-selected={tab === t.id} class:active={tab === t.id} onclick={() => show(t.id)}>{t.label}</button>
+        <button role="tab" aria-selected={tab === t.id} class:active={tab === t.id} onclick={() => show(t.id)}><Icon name={t.icon} /><span>{t.label}</span></button>
       {/each}
     </div>
 
-    <div class="content" role="tabpanel">
-      {#if tab === 'general'}
-        <dl>
-          <dt>Telegram</dt><dd>{app.telegram?.user ?? 'nicht verbunden'}</dd>
-          <dt>Segmentgröße</dt><dd>{info.blockMiB} MiB</dd>
-          <dt>Letztes Backup</dt><dd>{info.backupAt ? new Date(info.backupAt).toLocaleString('de-DE') : 'Noch keines'}</dd>
-          {#if info.diskFree >= 0}<dt>Frei auf dem Server</dt><dd>{formatSize(info.diskFree)}</dd>{/if}
-          <dt>Zwei-Faktor</dt><dd>{info.totpEnabled ? 'Aktiv' : 'Aus'}</dd>
-          <dt>SFTP</dt><dd>{info.sftpEnabled ? 'Aktiv' : 'Aus'}</dd>
-          <dt>WebDAV</dt><dd>{info.webdavEnabled ? 'Aktiv' : 'Aus'}</dd>
-        </dl>
-        <label class="theme">Darstellung
-          <select bind:value={theme} onchange={() => setTheme(theme)}>
-            <option value="auto">Automatisch (wie das System)</option>
-            <option value="light">Hell</option>
-            <option value="dark">Dunkel</option>
-          </select>
-        </label>
-        {#if info.canNotify}
+    <div class="side">
+      <div class="content" role="tabpanel" bind:this={content}>
+        {#if !info}
+          <p>{error ? 'Die Einstellungen konnten nicht geladen werden.' : 'Wird geladen …'}</p>
+        {:else if tab === 'general'}
           <section>
-            <h3>Benachrichtigungen</h3>
-            <p>Meldet neue Anmeldungen, gesperrte Fehlversuche, hängende Uploads, fehlgeschlagene Backups und fehlende Dateien als Erinnerung in „Gespeicherte Nachrichten“ bei Telegram. Dateinamen stehen darin im Klartext.</p>
-            <label class="check"><input type="checkbox" checked={info.notify} onchange={saveNotify} /> Über Telegram benachrichtigen</label>
-            <button class="secondary" onclick={testNotify}>Testnachricht senden</button>
+            <h3>Überblick</h3>
+            <dl>
+              <dt>Telegram</dt><dd>{app.telegram?.user ?? 'nicht verbunden'}</dd>
+              <dt>Segmentgröße</dt><dd>{info.blockMiB} MiB</dd>
+              <dt>Letztes Backup</dt><dd>{info.backupAt ? new Date(info.backupAt).toLocaleString('de-DE') : 'Noch keines'}</dd>
+              {#if info.diskFree >= 0}<dt>Frei auf dem Server</dt><dd>{formatSize(info.diskFree)}</dd>{/if}
+              <dt>Zwei-Faktor</dt><dd>{info.totpEnabled ? 'Aktiv' : 'Aus'}</dd>
+              <dt>SFTP</dt><dd>{info.sftpEnabled ? 'Aktiv' : 'Aus'}</dd>
+              <dt>WebDAV</dt><dd>{info.webdavEnabled ? 'Aktiv' : 'Aus'}</dd>
+            </dl>
           </section>
-        {/if}
-      {:else if tab === 'storage'}
-        <section>
-          <h3>Segmentgröße</h3>
-          <p>Größere Dateien werden in Segmente geteilt, jedes ist eine Nachricht bei Telegram. Bei einem Abbruch wird nur das laufende Segment wiederholt.</p>
-          <p>Die Größe gilt für neue Uploads. Unverschlüsselte Dateien bleiben bis zur doppelten Größe am Stück, höchstens bis 2000 MiB.</p>
-          <label>Größe pro Segment
-            <select bind:value={blockMiB} onchange={saveBlocks}>
-              {#if !BLOCK_SIZES.includes(info.blockMiB)}<option value={info.blockMiB}>{info.blockMiB} MiB</option>{/if}
-              {#each BLOCK_SIZES as size}<option value={size}>{size} MiB{size === 1024 ? ' (Standard)' : ''}</option>{/each}
-            </select>
-          </label>
-        </section>
-
-        <section>
-          <h3>Geschwindigkeit</h3>
-          <p>Begrenzt den Verkehr zwischen Server und Telegram, 0 heißt unbegrenzt. Schnell umstellen geht auch unten rechts in der Statusleiste.</p>
-          <form onsubmit={saveLimits}>
-            <div class="pair">
-              <label>Upload in MB/s<input type="number" min="0" step="0.1" required bind:value={limitUp} /></label>
-              <label>Download in MB/s<input type="number" min="0" step="0.1" required bind:value={limitDown} /></label>
-            </div>
-            <button class="secondary">Speichern</button>
-          </form>
-        </section>
-
-        {#if info.bots}
           <section>
-            <h3>Download-Helfer</h3>
-            <p>Telegram erlaubt jeder Anmeldung etwa 5 MB/s beim Herunterladen. Jeder Bot, der Admin im Speicherkanal ist, lädt mit und bringt ungefähr so viel dazu. Die App legt Bots bei @BotFather an und trägt sie im Kanal ein.</p>
-            {#if bots.length}
-              <ul class="bots">
-                {#each bots as b (b.id)}
-                  <li>
-                    <span class="name">{botName(b)}</span>
-                    <span class="state {b.state}" title={b.error ?? ''}>{BOT_STATES[b.state] ?? b.state}{b.error ? `: ${b.error}` : ''}</span>
-                    {#if b.source === 'env'}
-                      <span class="src">aus .env</span>
-                    {:else}
-                      <button class="secondary" disabled={botBusy} onclick={() => removeBot(b)}>Entfernen</button>
-                    {/if}
-                  </li>
-                {/each}
-              </ul>
-            {:else}
-              <p>Noch keine Download-Helfer.</p>
-            {/if}
-            <div class="row">
-              <button class="secondary" disabled={botBusy} onclick={createBot}>{botBusy ? 'Bitte warten …' : 'Neuen Bot anlegen'}</button>
+            <h3>Darstellung</h3>
+            <div class="themes" role="radiogroup" aria-label="Darstellung">
+              {#each THEMES as [value, label] (value)}
+                <label class:on={theme === value}><input type="radio" name="theme" {value} bind:group={theme} onchange={() => setTheme(value)} />{label}</label>
+              {/each}
             </div>
-            <form class="token" onsubmit={addBot}>
-              <label>Oder Token eines vorhandenen Bots<input bind:value={botToken} required placeholder="123456789:ABC…" autocomplete="off" spellcheck="false" /></label>
-              <button class="secondary" disabled={botBusy}>Hinzufügen</button>
-            </form>
           </section>
-        {/if}
-
-        <section>
-          <h3>Regelmäßige Prüfung</h3>
-          <p>Fragt Telegram, ob alle Dateien noch vollständig da sind, ohne sie herunterzuladen.{info.autoVerifyAt ? ` Zuletzt am ${new Date(info.autoVerifyAt * 1000).toLocaleString('de-DE')}.` : ''}</p>
-          <label>Alle Dateien prüfen
-            <select bind:value={autoVerify} onchange={saveAutoVerify}>
-              {#if !VERIFY_TIMES.some(([d]) => d === info.autoVerify)}<option value={info.autoVerify}>Alle {info.autoVerify} Tage</option>{/if}
-              {#each VERIFY_TIMES as [days, label]}<option value={days}>{label}</option>{/each}
-            </select>
-          </label>
-        </section>
-
-        <section>
-          <h3>Backup der Metadaten</h3>
-          <p>{info.backupAt ? `Letztes Backup: ${new Date(info.backupAt).toLocaleString('de-DE')}` : 'Noch kein Backup'}. Backups liegen verschlüsselt im Speicherkanal.</p>
-          <button class="secondary" onclick={() => run(() => post('/backup'), 'Backup wurde gespeichert.')}>Jetzt sichern</button>
-        </section>
-
-        <section>
-          <h3>Komplett-Backup für einen Umzug</h3>
-          <p>Eine Datei mit allem, was dieser Server weiß: Ordner und Dateinamen, Telegram-Anmeldung, Konten und angemeldete Geräte, Freigaben, Einstellungen, noch nicht hochgeladene Dateien, Vorschaubilder und Editor-Entwürfe. Sie ist mit deiner Passphrase verschlüsselt.</p>
-          <p>Auf einem neuen Server startest du den Container mit leerem Volume und wählst bei der Einrichtung „Aus Backup wiederherstellen“. Dort geht es genau an dieser Stelle weiter.</p>
-          <label class="check"><input type="checkbox" bind:checked={moveAway} /> Diesen Server danach stilllegen (für einen Umzug)</label>
-          <button class="secondary" onclick={fullBackup}>Komplett-Backup herunterladen</button>
-        </section>
-      {:else if tab === 'security'}
-        <section>
-          <h3>Angemeldete Geräte</h3>
-          <p>Browser bleiben 7 Tage angemeldet, die Android-App bleibt angemeldet, solange sie mindestens alle 180 Tage genutzt wird. Ein neues Web-Kennwort meldet alle anderen ab.</p>
-          <ul class="bots devices">
-            {#each sessions as se (se.id)}
-              <li>
-                <span class="name">{se.name || 'Unbekanntes Gerät'}</span>
-                <span class="state">{se.kind === 'app' ? 'App' : 'Browser'} · {se.current ? 'dieses Gerät' : ago(se.lastSeen)}{se.ip ? ` · ${se.ip}` : ''}</span>
-                {#if !se.current}<button class="secondary" onclick={() => revoke(se)}>Abmelden</button>{/if}
-              </li>
-            {/each}
-          </ul>
-          {#if sessions.length > 1}
-            <button class="secondary" onclick={revokeOthers}>Alle anderen abmelden</button>
+          {#if info.canNotify}
+            <section>
+              <h3>Benachrichtigungen</h3>
+              <p>Meldet neue Anmeldungen, gesperrte Fehlversuche, hängende Uploads, fehlgeschlagene Backups und fehlende Dateien als Erinnerung in „Gespeicherte Nachrichten“ bei Telegram. Dateinamen stehen darin im Klartext.</p>
+              <label class="check"><input type="checkbox" checked={info.notify} onchange={saveNotify} /> Über Telegram benachrichtigen</label>
+              <button class="secondary" onclick={testNotify}>Testnachricht senden</button>
+            </section>
           {/if}
-        </section>
-
-        <section>
-          <h3>Tresor automatisch sperren</h3>
-          <p>Ohne Nutzung wird der Schlüssel vergessen und die Passphrase wieder benötigt. Bis dahin ruhen auch Freigaben, SFTP und WebDAV. Laufende Übertragungen werden abgewartet.</p>
-          <label>Sperren
-            <select bind:value={autoLock} onchange={saveAutoLock}>
-              {#if !LOCK_TIMES.some(([m]) => m === info.autoLock)}<option value={info.autoLock}>Nach {info.autoLock} Minuten</option>{/if}
-              {#each LOCK_TIMES as [minutes, label]}<option value={minutes}>{label}</option>{/each}
-            </select>
-          </label>
-        </section>
-
-        <section>
-          <h3>Zugangsdaten ändern</h3>
-          <form onsubmit={saveCredential}>
-            <label>Was ändern?
-              <select bind:value={target}>
-                <option value="password">Web-Kennwort</option>
-                <option value="passphrase">Passphrase der Verschlüsselung</option>
+        {:else if tab === 'storage'}
+          <section>
+            <h3>Segmentgröße</h3>
+            <p>Größere Dateien werden in Segmente geteilt, jedes ist eine Nachricht bei Telegram. Bei einem Abbruch wird nur das laufende Segment wiederholt.</p>
+            <p>Die Größe gilt für neue Uploads. Unverschlüsselte Dateien bleiben bis zur doppelten Größe am Stück, höchstens bis 2000 MiB.</p>
+            <label>Größe pro Segment
+              <select bind:value={blockMiB} onchange={saveBlocks}>
+                {#if !BLOCK_SIZES.includes(info.blockMiB)}<option value={info.blockMiB}>{info.blockMiB} MiB</option>{/if}
+                {#each BLOCK_SIZES as size}<option value={size}>{size} MiB{size === 1024 ? ' (Standard)' : ''}</option>{/each}
               </select>
             </label>
-            <label>Aktuelles Web-Kennwort<input type="password" bind:value={current} required autocomplete="current-password" /></label>
-            <label>Neuer Wert<input type="password" bind:value={next} required autocomplete="new-password" /></label>
-            <button class="secondary">Speichern</button>
-          </form>
-        </section>
+          </section>
 
-        <section>
-          <h3>Zwei-Faktor-Anmeldung</h3>
-          {#if info.totpEnabled}
-            {#if recovery.length}
-              <p>Bewahre diese Wiederherstellungscodes sicher auf. Jeder ersetzt einmal den Code aus der App, falls dein Handy weg ist. Sie werden nur jetzt angezeigt.</p>
-              <code class="codes">{recovery.join('\n')}</code>
-              <button class="secondary copy" onclick={() => copyText(recovery.join('\n'))}>Codes kopieren</button>
-            {:else}
-              <p>Aktiv, noch {info.recoveryLeft} Wiederherstellungscodes übrig.{info.recoveryLeft < 3 ? ' Für neue Codes schalte 2FA ab und richte es neu ein.' : ''}</p>
-            {/if}
-            <form onsubmit={disableTotp}>
-              <label>Aktuelles Web-Kennwort<input type="password" bind:value={totpCurrent} required autocomplete="current-password" /></label>
-              <button class="secondary">Abschalten</button>
-            </form>
-          {:else if totp}
-            <p>Scanne den Code mit deiner Authenticator-App oder trage den Schlüssel von Hand ein:</p>
-            {#if totp.qr}<img class="qr" src={totp.qr} alt="QR-Code für die Authenticator-App" />{/if}
-            <code>{totp.secret}</code>
-            <label>Code aus der App<input bind:value={totpCode} inputmode="numeric" autocomplete="one-time-code" /></label>
-            <button class="secondary" onclick={confirmTotp}>Bestätigen</button>
-          {:else}
-            <p>Aus. Bei der Anmeldung wird nur das Kennwort abgefragt.</p>
-            <form onsubmit={beginTotp}>
-              <label>Aktuelles Web-Kennwort<input type="password" bind:value={totpCurrent} required autocomplete="current-password" /></label>
-              <button class="secondary">Einrichten</button>
-            </form>
-          {/if}
-        </section>
-      {:else}
-        <section>
-          <h3>SFTP</h3>
-          <p>{info.sftpEnabled ? `Aktiv, Benutzer „${info.username}“, Port 2222.` : 'Aus, der Port ist geschlossen. Mit einem Kennwort oder einem SSH-Schlüssel wird SFTP eingeschaltet.'}</p>
-          <form onsubmit={saveSftp}>
-            <label>Aktuelles Web-Kennwort<input type="password" bind:value={sftpCurrent} required autocomplete="current-password" /></label>
-            <label>{info.sftpPassword ? 'Neues SFTP-Kennwort' : 'SFTP-Kennwort'}<input type="password" bind:value={sftpPassword} required autocomplete="new-password" /></label>
-            <div class="row">
-              <button class="secondary">{info.sftpPassword ? 'Kennwort ändern' : 'Kennwort setzen'}</button>
-              {#if info.sftpPassword}<button type="button" class="secondary" disabled={!sftpCurrent} onclick={disableSftp}>{info.sftpKeys ? 'Kennwort entfernen' : 'SFTP abschalten'}</button>{/if}
-            </div>
-          </form>
-          <form class="token" onsubmit={saveKeys}>
-            <label>Öffentliche SSH-Schlüssel, einer pro Zeile<textarea rows="3" bind:value={sftpKeys} placeholder="ssh-ed25519 AAAA… name" spellcheck="false" autocomplete="off"></textarea></label>
-            <label>Aktuelles Web-Kennwort<input type="password" bind:value={keysCurrent} required autocomplete="current-password" /></label>
-            <button class="secondary">Schlüssel speichern</button>
-          </form>
-        </section>
-
-        {#if info.webdavPort}
           <section>
-            <h3>WebDAV</h3>
-            <p>{info.webdavEnabled ? `Aktiv, Benutzer „${info.username}“, Port ${info.webdavPort}, nur verschlüsselt (HTTPS).` : 'Aus, der Port ist geschlossen. Mit einem Kennwort wird WebDAV eingeschaltet.'}</p>
-            <p>WebDAV geht nicht über den Cloudflare-Tunnel. Verbinde dich direkt mit dem Server, über seine IP oder einen Namen, der auf ihn zeigt, zum Beispiel {davUrl || 'https://server:8443/'}</p>
-            {#if info.webdavCert}
-              <div class="cert">
-                <p>{info.webdavCert.own ? 'Eigenes Zertifikat' : 'Selbst erstelltes Zertifikat'} für {info.webdavCert.hosts.join(', ')}, gültig bis {new Date(info.webdavCert.notAfter * 1000).toLocaleDateString('de-DE')}.{info.webdavCert.own ? '' : ' Damit Windows, macOS oder dein Programm ihm vertraut, importiere es einmal als vertrauenswürdige Stammzertifizierungsstelle.'}</p>
-                <p>Fingerabdruck (SHA-256):</p>
-                <code>{info.webdavCert.fingerprint}</code>
-                {#if !info.webdavCert.own}<a class="button secondary" href="/api/settings/webdav/cert" download>Zertifikat herunterladen</a>
-                  <button class="secondary" onclick={newCert}>Neu erstellen</button>{/if}
+            <h3>Geschwindigkeit</h3>
+            <p>Begrenzt den Verkehr zwischen Server und Telegram, 0 heißt unbegrenzt. Schnell umstellen geht auch unten rechts in der Statusleiste.</p>
+            <form onsubmit={saveLimits}>
+              <div class="pair">
+                <label>Upload in MB/s<input type="number" min="0" step="0.1" required bind:value={limitUp} /></label>
+                <label>Download in MB/s<input type="number" min="0" step="0.1" required bind:value={limitDown} /></label>
               </div>
-            {:else if info.webdavError}
-              <p class="err">Zertifikat: {info.webdavError}</p>
-            {/if}
-            <form onsubmit={saveDav}>
-              <label>Aktuelles Web-Kennwort<input type="password" bind:value={davCurrent} required autocomplete="current-password" /></label>
-              <label>{info.webdavEnabled ? 'Neues WebDAV-Kennwort' : 'WebDAV-Kennwort'}<input type="password" bind:value={davPassword} required autocomplete="new-password" /></label>
-              <div class="row">
-                <button class="secondary">{info.webdavEnabled ? 'Kennwort ändern' : 'WebDAV einschalten'}</button>
-                {#if info.webdavEnabled}<button type="button" class="secondary" disabled={!davCurrent} onclick={disableDav}>WebDAV abschalten</button>{/if}
-              </div>
+              <button class="secondary">Speichern</button>
             </form>
           </section>
-        {/if}
-      {/if}
-    </div>
 
-    {#if message}<p class="ok" role="status">{message}</p>{/if}
-    {#if error}<p class="err" role="alert">{error}</p>{/if}
-  {/if}
+          {#if info.bots}
+            <section>
+              <h3>Download-Helfer</h3>
+              <p>Telegram erlaubt jeder Anmeldung etwa 5 MB/s beim Herunterladen. Jeder Bot, der Admin im Speicherkanal ist, lädt mit und bringt ungefähr so viel dazu. Die App legt Bots bei @BotFather an und trägt sie im Kanal ein.</p>
+              {#if bots.length}
+                <ul class="bots">
+                  {#each bots as b (b.id)}
+                    <li>
+                      <span class="name">{botName(b)}</span>
+                      <span class="state {b.state}" title={b.error ?? ''}>{BOT_STATES[b.state] ?? b.state}{b.error ? `: ${b.error}` : ''}</span>
+                      {#if b.source === 'env'}
+                        <span class="src">aus .env</span>
+                      {:else}
+                        <button class="secondary" disabled={botBusy} onclick={() => removeBot(b)}>Entfernen</button>
+                      {/if}
+                    </li>
+                  {/each}
+                </ul>
+              {:else}
+                <p>Noch keine Download-Helfer.</p>
+              {/if}
+              <div class="row">
+                <button class="secondary" disabled={botBusy} onclick={createBot}>{botBusy ? 'Bitte warten …' : 'Neuen Bot anlegen'}</button>
+              </div>
+              <form class="token" onsubmit={addBot}>
+                <label>Oder Token eines vorhandenen Bots<input bind:value={botToken} required placeholder="123456789:ABC…" autocomplete="off" spellcheck="false" /></label>
+                <button class="secondary" disabled={botBusy}>Hinzufügen</button>
+              </form>
+            </section>
+          {/if}
+
+          <section>
+            <h3>Regelmäßige Prüfung</h3>
+            <p>Fragt Telegram, ob alle Dateien noch vollständig da sind, ohne sie herunterzuladen.{info.autoVerifyAt ? ` Zuletzt am ${new Date(info.autoVerifyAt * 1000).toLocaleString('de-DE')}.` : ''}</p>
+            <label>Alle Dateien prüfen
+              <select bind:value={autoVerify} onchange={saveAutoVerify}>
+                {#if !VERIFY_TIMES.some(([d]) => d === info.autoVerify)}<option value={info.autoVerify}>Alle {info.autoVerify} Tage</option>{/if}
+                {#each VERIFY_TIMES as [days, label]}<option value={days}>{label}</option>{/each}
+              </select>
+            </label>
+          </section>
+
+          <section>
+            <h3>Backup der Metadaten</h3>
+            <p>{info.backupAt ? `Letztes Backup: ${new Date(info.backupAt).toLocaleString('de-DE')}` : 'Noch kein Backup'}. Backups liegen verschlüsselt im Speicherkanal.</p>
+            <button class="secondary" onclick={() => run(() => post('/backup'), 'Backup wurde gespeichert.')}>Jetzt sichern</button>
+          </section>
+
+          <section>
+            <h3>Komplett-Backup für einen Umzug</h3>
+            <p>Eine Datei mit allem, was dieser Server weiß: Ordner und Dateinamen, Telegram-Anmeldung, Konten und angemeldete Geräte, Freigaben, Einstellungen, noch nicht hochgeladene Dateien, Vorschaubilder und Editor-Entwürfe. Sie ist mit deiner Passphrase verschlüsselt.</p>
+            <p>Auf einem neuen Server startest du den Container mit leerem Volume und wählst bei der Einrichtung „Aus Backup wiederherstellen“. Dort geht es genau an dieser Stelle weiter.</p>
+            <label class="check"><input type="checkbox" bind:checked={moveAway} /> Diesen Server danach stilllegen (für einen Umzug)</label>
+            <button class="secondary" onclick={fullBackup}>Komplett-Backup herunterladen</button>
+          </section>
+        {:else if tab === 'security'}
+          <section>
+            <h3>Angemeldete Geräte</h3>
+            <p>Browser bleiben 7 Tage angemeldet, die Android-App bleibt angemeldet, solange sie mindestens alle 180 Tage genutzt wird. Ein neues Web-Kennwort meldet alle anderen ab.</p>
+            <ul class="bots devices">
+              {#each sessions as se (se.id)}
+                <li>
+                  <span class="name">{se.name || 'Unbekanntes Gerät'}</span>
+                  <span class="state">{se.kind === 'app' ? 'App' : 'Browser'} · {se.current ? 'dieses Gerät' : ago(se.lastSeen)}{se.ip ? ` · ${se.ip}` : ''}</span>
+                  {#if !se.current}<button class="secondary" onclick={() => revoke(se)}>Abmelden</button>{/if}
+                </li>
+              {/each}
+            </ul>
+            {#if sessions.length > 1}
+              <button class="secondary" onclick={revokeOthers}>Alle anderen abmelden</button>
+            {/if}
+          </section>
+
+          <section>
+            <h3>Tresor automatisch sperren</h3>
+            <p>Ohne Nutzung wird der Schlüssel vergessen und die Passphrase wieder benötigt. Bis dahin ruhen auch Freigaben, SFTP und WebDAV. Laufende Übertragungen werden abgewartet.</p>
+            <label>Sperren
+              <select bind:value={autoLock} onchange={saveAutoLock}>
+                {#if !LOCK_TIMES.some(([m]) => m === info.autoLock)}<option value={info.autoLock}>Nach {info.autoLock} Minuten</option>{/if}
+                {#each LOCK_TIMES as [minutes, label]}<option value={minutes}>{label}</option>{/each}
+              </select>
+            </label>
+          </section>
+
+          <section>
+            <h3>Zugangsdaten ändern</h3>
+            <form onsubmit={saveCredential}>
+              <label>Was ändern?
+                <select bind:value={target}>
+                  <option value="password">Web-Kennwort</option>
+                  <option value="passphrase">Passphrase der Verschlüsselung</option>
+                </select>
+              </label>
+              <label>Aktuelles Web-Kennwort<input type="password" bind:value={current} required autocomplete="current-password" /></label>
+              <label>Neuer Wert<input type="password" bind:value={next} required autocomplete="new-password" /></label>
+              <button class="secondary">Speichern</button>
+            </form>
+          </section>
+
+          <section>
+            <h3>Zwei-Faktor-Anmeldung</h3>
+            {#if info.totpEnabled}
+              {#if recovery.length}
+                <p>Bewahre diese Wiederherstellungscodes sicher auf. Jeder ersetzt einmal den Code aus der App, falls dein Handy weg ist. Sie werden nur jetzt angezeigt.</p>
+                <code class="codes">{recovery.join('\n')}</code>
+                <button class="secondary copy" onclick={() => copyText(recovery.join('\n'))}>Codes kopieren</button>
+              {:else}
+                <p>Aktiv, noch {info.recoveryLeft} Wiederherstellungscodes übrig.{info.recoveryLeft < 3 ? ' Für neue Codes schalte 2FA ab und richte es neu ein.' : ''}</p>
+              {/if}
+              <form onsubmit={disableTotp}>
+                <label>Aktuelles Web-Kennwort<input type="password" bind:value={totpCurrent} required autocomplete="current-password" /></label>
+                <button class="secondary">Abschalten</button>
+              </form>
+            {:else if totp}
+              <p>Scanne den Code mit deiner Authenticator-App oder trage den Schlüssel von Hand ein:</p>
+              {#if totp.qr}<img class="qr" src={totp.qr} alt="QR-Code für die Authenticator-App" />{/if}
+              <code>{totp.secret}</code>
+              <label>Code aus der App<input bind:value={totpCode} inputmode="numeric" autocomplete="one-time-code" /></label>
+              <button class="secondary" onclick={confirmTotp}>Bestätigen</button>
+            {:else}
+              <p>Aus. Bei der Anmeldung wird nur das Kennwort abgefragt.</p>
+              <form onsubmit={beginTotp}>
+                <label>Aktuelles Web-Kennwort<input type="password" bind:value={totpCurrent} required autocomplete="current-password" /></label>
+                <button class="secondary">Einrichten</button>
+              </form>
+            {/if}
+          </section>
+        {:else}
+          <section>
+            <h3>SFTP</h3>
+            <p>{info.sftpEnabled ? `Aktiv, Benutzer „${info.username}“, Port 2222.` : 'Aus, der Port ist geschlossen. Mit einem Kennwort oder einem SSH-Schlüssel wird SFTP eingeschaltet.'}</p>
+            <form onsubmit={saveSftp}>
+              <label>Aktuelles Web-Kennwort<input type="password" bind:value={sftpCurrent} required autocomplete="current-password" /></label>
+              <label>{info.sftpPassword ? 'Neues SFTP-Kennwort' : 'SFTP-Kennwort'}<input type="password" bind:value={sftpPassword} required autocomplete="new-password" /></label>
+              <div class="row">
+                <button class="secondary">{info.sftpPassword ? 'Kennwort ändern' : 'Kennwort setzen'}</button>
+                {#if info.sftpPassword}<button type="button" class="secondary" disabled={!sftpCurrent} onclick={disableSftp}>{info.sftpKeys ? 'Kennwort entfernen' : 'SFTP abschalten'}</button>{/if}
+              </div>
+            </form>
+            <form class="token" onsubmit={saveKeys}>
+              <label>Öffentliche SSH-Schlüssel, einer pro Zeile<textarea rows="3" bind:value={sftpKeys} placeholder="ssh-ed25519 AAAA… name" spellcheck="false" autocomplete="off"></textarea></label>
+              <label>Aktuelles Web-Kennwort<input type="password" bind:value={keysCurrent} required autocomplete="current-password" /></label>
+              <button class="secondary">Schlüssel speichern</button>
+            </form>
+          </section>
+
+          {#if info.webdavPort}
+            <section>
+              <h3>WebDAV</h3>
+              <p>{info.webdavEnabled ? `Aktiv, Benutzer „${info.username}“, Port ${info.webdavPort}, nur verschlüsselt (HTTPS).` : 'Aus, der Port ist geschlossen. Mit einem Kennwort wird WebDAV eingeschaltet.'}</p>
+              <p>WebDAV geht nicht über den Cloudflare-Tunnel. Verbinde dich direkt mit dem Server, über seine IP oder einen Namen, der auf ihn zeigt, zum Beispiel {davUrl || 'https://server:8443/'}</p>
+              {#if info.webdavCert}
+                <div class="cert">
+                  <p>{info.webdavCert.own ? 'Eigenes Zertifikat' : 'Selbst erstelltes Zertifikat'} für {info.webdavCert.hosts.join(', ')}, gültig bis {new Date(info.webdavCert.notAfter * 1000).toLocaleDateString('de-DE')}.{info.webdavCert.own ? '' : ' Damit Windows, macOS oder dein Programm ihm vertraut, importiere es einmal als vertrauenswürdige Stammzertifizierungsstelle.'}</p>
+                  <p>Fingerabdruck (SHA-256):</p>
+                  <code>{info.webdavCert.fingerprint}</code>
+                  {#if !info.webdavCert.own}<a class="button secondary" href="/api/settings/webdav/cert" download>Zertifikat herunterladen</a>
+                    <button class="secondary" onclick={newCert}>Neu erstellen</button>{/if}
+                </div>
+              {:else if info.webdavError}
+                <p class="err">Zertifikat: {info.webdavError}</p>
+              {/if}
+              <form onsubmit={saveDav}>
+                <label>Aktuelles Web-Kennwort<input type="password" bind:value={davCurrent} required autocomplete="current-password" /></label>
+                <label>{info.webdavEnabled ? 'Neues WebDAV-Kennwort' : 'WebDAV-Kennwort'}<input type="password" bind:value={davPassword} required autocomplete="new-password" /></label>
+                <div class="row">
+                  <button class="secondary">{info.webdavEnabled ? 'Kennwort ändern' : 'WebDAV einschalten'}</button>
+                  {#if info.webdavEnabled}<button type="button" class="secondary" disabled={!davCurrent} onclick={disableDav}>WebDAV abschalten</button>{/if}
+                </div>
+              </form>
+            </section>
+          {/if}
+        {/if}
+      </div>
+      {#if message}<p class="note ok" role="status"><Icon name="check" size={16} />{message}</p>{/if}
+      {#if error}<p class="note err" role="alert"><Icon name="info" size={16} />{error}</p>{/if}
+    </div>
+  </div>
 </Dialog>
 
 <style>
-  .tabs {
+  .layout {
     display: flex;
-    gap: 2px;
-    margin-bottom: 14px;
-    border-bottom: 1px solid var(--line);
+    height: 100%;
+  }
+  .tabs {
+    display: grid;
+    gap: 4px;
+    align-content: start;
+    width: 190px;
+    flex: none;
+    padding: 14px 12px;
+    border-right: 1px solid var(--line);
+    background: var(--surface-2);
   }
   .tabs button {
-    padding: 6px 10px;
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    height: 40px;
+    padding: 0 12px;
     border: 0;
-    border-bottom: 2px solid transparent;
+    border-radius: var(--radius);
     background: none;
-    color: var(--muted);
+    text-align: left;
     cursor: pointer;
   }
+  .tabs button:hover {
+    background: var(--hover);
+  }
   .tabs button.active {
-    color: var(--text);
-    border-bottom-color: var(--accent);
+    background: var(--accent);
+    color: var(--on-accent);
     font-weight: 600;
   }
+  .side {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
   .content {
-    min-height: 230px;
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    padding: 18px 22px 22px;
+  }
+  section {
+    padding: 20px 0;
+    border-top: 1px solid var(--line);
+  }
+  section:first-child {
+    border-top: 0;
+    padding-top: 0;
   }
   dl {
     display: grid;
     grid-template-columns: auto 1fr;
-    gap: 8px 16px;
+    gap: 9px 24px;
     margin: 0;
   }
   dt {
     color: var(--muted);
   }
-  .theme {
-    margin-top: 20px;
+  dd {
+    margin: 0;
+    font-weight: 500;
+    overflow-wrap: anywhere;
+  }
+  .themes {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+    gap: 8px;
+  }
+  .themes label {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: var(--control);
+    margin: 0;
+    padding: 0 14px;
+    border: 1px solid var(--control-line);
+    border-radius: var(--radius);
+    cursor: pointer;
+  }
+  .themes label:hover {
+    border-color: var(--accent);
+  }
+  .themes label.on {
+    border-color: var(--accent);
+    background: var(--accent-soft);
   }
   .cert {
-    margin-bottom: 12px;
-  }
-  a.button {
-    display: inline-flex;
-    align-items: center;
-    height: 32px;
-    padding: 0 14px;
-    text-decoration: none;
-    color: inherit;
+    margin-bottom: 14px;
   }
   .pair {
     display: flex;
@@ -516,36 +584,32 @@
     flex: 1;
     min-width: 0;
   }
-  dd {
-    margin: 0;
-    overflow-wrap: anywhere;
-  }
-  section {
-    padding: 12px 0;
-    border-top: 1px solid var(--line);
-  }
-  section:first-child {
-    border-top: 0;
-    padding-top: 0;
-  }
   h3 {
     margin: 0 0 8px;
-    font-size: 14px;
-    font-weight: 600;
+    font-size: 15px;
+    font-weight: 650;
   }
   p {
-    margin: 0 0 8px;
+    margin: 0 0 12px;
+    max-width: 68ch;
     color: var(--muted);
+    overflow-wrap: anywhere;
   }
   label {
     display: grid;
-    gap: 4px;
-    margin-bottom: 10px;
+    gap: 6px;
+    margin-bottom: 14px;
+    font-weight: 600;
+  }
+  label :is(input, select, textarea) {
+    font-weight: 400;
   }
   label.check {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 10px;
+    font-weight: 500;
+    cursor: pointer;
   }
   .row {
     display: flex;
@@ -554,10 +618,11 @@
   }
   code {
     display: block;
-    padding: 8px;
-    margin-bottom: 10px;
+    padding: 10px 12px;
+    margin-bottom: 12px;
     background: var(--surface-2);
-    border-radius: 4px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius);
     overflow-wrap: anywhere;
     user-select: all;
   }
@@ -566,34 +631,37 @@
     font-variant-numeric: tabular-nums;
   }
   .copy {
-    margin-bottom: 12px;
+    margin-bottom: 14px;
   }
   .qr {
     display: block;
     width: 200px;
     max-width: 100%;
-    margin-bottom: 10px;
-    border-radius: 4px;
+    margin-bottom: 12px;
+    border-radius: var(--radius);
   }
   textarea {
     width: 100%;
-    box-sizing: border-box;
     resize: vertical;
     font: 12px/1.5 Consolas, 'Cascadia Mono', monospace;
   }
-  .ok {
-    color: var(--text);
-  }
   .bots {
     list-style: none;
-    margin: 0 0 10px;
+    margin: 0 0 14px;
     padding: 0;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius);
   }
   .bots li {
     display: flex;
     align-items: center;
     gap: 12px;
-    padding: 4px 0;
+    min-height: 48px;
+    padding: 5px 6px 5px 14px;
+    border-top: 1px solid var(--line);
+  }
+  .bots li:first-child {
+    border-top: 0;
   }
   .bots .name {
     font-weight: 600;
@@ -614,25 +682,67 @@
     font-size: 12px;
   }
   .token {
-    margin-top: 12px;
+    margin-top: 18px;
   }
-  @media (max-width: 560px) {
+  p.err {
+    color: var(--danger);
+  }
+  /* Always in view, wherever the button was that caused it. */
+  .note {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    max-width: none;
+    margin: 0;
+    padding: 11px 22px;
+    border-top: 1px solid var(--line);
+    flex: none;
+  }
+  .note > :global(svg) {
+    flex: none;
+  }
+  .note.ok {
+    background: color-mix(in srgb, #2f9e62 12%, var(--surface));
+    color: var(--success-text);
+  }
+  .note.err {
+    background: color-mix(in srgb, var(--danger) 12%, var(--surface));
+  }
+  @media (max-width: 640px) {
+    .layout {
+      flex-direction: column;
+    }
+    .side {
+      min-height: 0;
+    }
+    .tabs {
+      display: flex;
+      width: auto;
+      padding: 8px;
+      border-right: 0;
+      border-bottom: 1px solid var(--line);
+    }
+    .tabs button {
+      flex: 1;
+      flex-direction: column;
+      justify-content: center;
+      gap: 3px;
+      height: 54px;
+      padding: 0 2px;
+      font-size: 12.5px;
+    }
+    .content {
+      padding: 16px;
+    }
     .devices li {
       flex-wrap: wrap;
       gap: 2px 12px;
+      padding: 8px 8px 8px 14px;
     }
     .devices .state {
       flex-basis: 100%;
       order: 2;
       white-space: normal;
-    }
-  }
-  .err {
-    color: var(--danger);
-  }
-  @media (pointer: coarse) {
-    a.button {
-      height: 46px;
     }
   }
 </style>

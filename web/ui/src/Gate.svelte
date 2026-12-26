@@ -1,5 +1,6 @@
 <script>
   import { api, ApiError, post } from './api.js'
+  import FileIcon from './FileIcon.svelte'
   import { isApp, onMessage, send } from './native.js'
 
   let { state: app, onchange } = $props()
@@ -106,7 +107,7 @@
 
   const titles = {
     setup: ['Einrichtung', 'Lege dein Konto und die Passphrase für die Verschlüsselung an.'],
-    login: ['Anmelden', 'Telegram Explorer'],
+    login: ['Anmelden', 'Melde dich mit deinem Konto auf diesem Server an.'],
     unlock: ['Tresor entsperren', 'Nach einem Neustart oder nach dem Sperren wird die Passphrase benötigt.'],
     phone: ['Mit Telegram verbinden', 'Telefonnummer mit Ländervorwahl, zum Beispiel +49 170 1234567.'],
     code: ['Code eingeben', 'Telegram hat dir einen Code geschickt.'],
@@ -117,6 +118,7 @@
 
 <main class="gate">
   <form onsubmit={submit}>
+    <div class="brand"><FileIcon node={{ isDir: true }} size={34} open /><strong>Telegram Explorer</strong></div>
     <h1>{titles[step][0]}</h1>
     <p>{titles[step][1]}</p>
 
@@ -160,7 +162,7 @@
 
     {#if error}<p class="err" role="alert">{error}</p>{/if}
     {#if step !== 'connecting'}
-      <button class="primary" disabled={busy}>{busy ? 'Bitte warten' : step === 'setup' ? (restoring ? 'Wiederherstellen' : 'Einrichten') : 'Weiter'}</button>
+      <button class="primary" disabled={busy}>{busy ? 'Bitte warten …' : step === 'setup' ? (restoring ? 'Wiederherstellen' : 'Einrichten') : 'Weiter'}</button>
     {/if}
     {#if bio}
       <button type="button" class="secondary bio" onclick={() => send({ type: 'bio', step })}>Mit Fingerabdruck</button>
@@ -171,49 +173,117 @@
 <style>
   .gate {
     min-height: 100vh;
+    min-height: 100dvh;
     display: grid;
     place-items: center;
     padding: 16px;
   }
   form {
-    width: min(380px, 100%);
+    width: min(420px, 100%);
     background: var(--surface);
-    border: 1px solid var(--line);
-    border-radius: 8px;
-    padding: 28px;
+    border: 1px solid var(--line-strong);
+    border-radius: 18px;
+    padding: 30px;
     box-shadow: var(--shadow-lg);
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    margin-bottom: 24px;
+    font-size: 16px;
   }
   h1 {
     margin: 0 0 4px;
-    font-size: 20px;
-    font-weight: 600;
+    font-size: 24px;
+    font-weight: 700;
+    letter-spacing: -0.015em;
   }
   p {
-    margin: 0 0 18px;
+    margin: 0 0 20px;
     color: var(--muted);
   }
   label {
     display: block;
-    margin-bottom: 12px;
-    font-weight: 500;
+    margin-bottom: 16px;
+    font-weight: 600;
   }
   small {
     color: var(--muted);
     font-weight: 400;
   }
   input {
-    margin-top: 4px;
+    margin-top: 6px;
     width: 100%;
+    font-weight: 400;
+  }
+  input:not([type='checkbox']) {
+    height: 42px;
   }
   .primary,
   .bio {
     width: 100%;
-    height: 34px;
+    height: 44px;
   }
   .bio {
-    margin-top: 8px;
+    margin-top: 10px;
+  }
+  .warn {
+    padding: 10px 14px;
+    border: 1px solid var(--warning);
+    border-radius: var(--radius);
+    background: color-mix(in srgb, var(--warning) 12%, var(--surface));
+    color: var(--warning-text);
+  }
+  .modes {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    margin-bottom: 18px;
+    padding: 4px;
+    border: 1px solid var(--line-strong);
+    border-radius: 12px;
+    background: var(--surface-2);
+  }
+  .modes button {
+    min-height: 38px;
+    padding: 4px 8px;
+    border: 0;
+    border-radius: var(--radius);
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .modes button:hover {
+    color: var(--text);
+  }
+  .modes button.active {
+    background: var(--accent);
+    color: var(--on-accent);
+    font-weight: 600;
+  }
+  label.check {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 500;
+  }
+  label.check input {
+    width: 18px;
+    margin: 0;
+  }
+  .hint {
+    font-size: 13px;
+  }
+  .err {
+    padding: 10px 14px;
+    border: 1px solid var(--danger);
+    border-radius: var(--radius);
+    background: color-mix(in srgb, var(--danger) 10%, var(--surface));
+    color: var(--text);
   }
   @media (pointer: coarse) {
+    input:not([type='checkbox']),
     .primary,
     .bio {
       height: 48px;
@@ -221,46 +291,5 @@
     form {
       padding: 24px 20px;
     }
-  }
-  .warn {
-    color: var(--warning-text);
-  }
-  .modes {
-    display: flex;
-    gap: 4px;
-    margin-bottom: 16px;
-    padding: 3px;
-    background: var(--surface-2);
-    border-radius: 6px;
-  }
-  .modes button {
-    flex: 1;
-    height: 30px;
-    border: 0;
-    border-radius: 4px;
-    background: transparent;
-    color: var(--muted);
-    cursor: pointer;
-  }
-  .modes button.active {
-    background: var(--surface);
-    color: var(--text);
-    box-shadow: var(--shadow, 0 1px 2px rgb(0 0 0 / 0.1));
-  }
-  label.check {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-weight: 400;
-  }
-  label.check input {
-    width: auto;
-    margin: 0;
-  }
-  .hint {
-    font-size: 13px;
-  }
-  .err {
-    color: var(--danger);
   }
 </style>

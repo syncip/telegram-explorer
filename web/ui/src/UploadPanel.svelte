@@ -4,7 +4,7 @@
   import { cancel, clearFinished, retry, uploads } from './uploads.svelte.js'
   import Icon from './Icon.svelte'
 
-  let { verify, onverifychange } = $props()
+  let { verify, onverifychange, onerror } = $props()
   let collapsed = $state(false)
   let tick = $state(0)
 
@@ -72,8 +72,12 @@
   })
 
   async function stopVerify() {
-    await api('/verify', { method: 'DELETE' })
-    onverifychange()
+    try {
+      await api('/verify', { method: 'DELETE' })
+      onverifychange()
+    } catch (err) {
+      onerror(err.message)
+    }
   }
 
   function clearDone() {
@@ -98,9 +102,10 @@
   <section class="panel" aria-label="Übertragungen" onmouseenter={() => (hovered = true)} onmouseleave={() => (hovered = false)}>
     <header>
       <button class="title" onclick={() => (collapsed = !collapsed)} aria-expanded={!collapsed}>
-        {active ? `Übertragungen (${active} aktiv)` : 'Übertragungen abgeschlossen'}{remaining ? `, ${remaining}` : ''}
+        <Icon name={collapsed ? 'up' : 'down'} size={15} />
+        <span>{active ? `Übertragungen (${active} aktiv)` : 'Übertragungen abgeschlossen'}{remaining ? `, ${remaining}` : ''}</span>
       </button>
-      <button class="icon" title="Abgeschlossene entfernen" aria-label="Abgeschlossene entfernen" onclick={clearDone}><Icon name="check" size={14} /></button>
+      <button class="icon" title="Abgeschlossene entfernen" aria-label="Abgeschlossene entfernen" onclick={clearDone}><Icon name="check" size={17} /></button>
     </header>
     {#if !collapsed}
       <ul>
@@ -109,7 +114,7 @@
             <div class="line">
               <span class="name">{verify.running ? `Prüfung: ${verify.current}` : 'Prüfung abgeschlossen'}</span>
               {#if verify.running}
-                <button class="icon sm" title="Prüfung abbrechen" aria-label="Prüfung abbrechen" onclick={stopVerify}><Icon name="close" size={12} /></button>
+                <button class="icon sm" title="Prüfung abbrechen" aria-label="Prüfung abbrechen" onclick={stopVerify}><Icon name="close" size={14} /></button>
               {:else}
                 <button class="icon sm" title="Bestätigen" aria-label="Bestätigen" onclick={stopVerify}><Icon name="check" size={14} /></button>
               {/if}
@@ -129,13 +134,13 @@
             <div class="line">
               <span class="name" title={item.name}>{item.name}</span>
               {#if item.state === 'error'}
-                <button class="icon sm" aria-label="Wiederholen" onclick={() => retry(item)}><Icon name="restore" size={13} /></button>
+                <button class="icon sm" title="Wiederholen" aria-label="Wiederholen" onclick={() => retry(item)}><Icon name="restore" size={15} /></button>
               {/if}
               {#if item.state === 'server' && (item.job?.error || item.job?.state === 'failed')}
-                <button class="icon sm" aria-label="Jetzt wiederholen" onclick={() => post(`/nodes/${item.nodeId}/retry`)}><Icon name="restore" size={13} /></button>
+                <button class="icon sm" title="Jetzt wiederholen" aria-label="Jetzt wiederholen" onclick={() => post(`/nodes/${item.nodeId}/retry`).catch((err) => onerror(err.message))}><Icon name="restore" size={15} /></button>
               {/if}
               {#if item.state === 'queued' || item.state === 'running' || item.state === 'error'}
-                <button class="icon sm" aria-label="Abbrechen" onclick={() => cancel(item)}><Icon name="close" size={12} /></button>
+                <button class="icon sm" title="Abbrechen" aria-label="Abbrechen" onclick={() => cancel(item)}><Icon name="close" size={14} /></button>
               {/if}
             </div>
             {#if item.state !== 'skipped'}
@@ -164,28 +169,33 @@
   .panel {
     position: fixed;
     right: 16px;
-    bottom: 34px;
+    bottom: 48px;
     width: min(380px, calc(100vw - 32px));
     z-index: 30;
     background: var(--surface);
-    border: 1px solid var(--line);
-    border-radius: 8px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-l);
     box-shadow: var(--shadow-lg);
     overflow: hidden;
   }
   header {
     display: flex;
     align-items: center;
-    padding: 2px 4px 2px 12px;
+    padding: 3px 6px 3px 4px;
     border-bottom: 1px solid var(--line);
+    background: var(--surface-2);
   }
   .title {
     flex: 1;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 12px;
     border: 0;
     background: none;
     text-align: left;
     font-weight: 600;
-    height: 32px;
+    min-height: 40px;
     cursor: pointer;
   }
   ul {
@@ -196,7 +206,7 @@
     overflow: auto;
   }
   ul > li {
-    padding: 8px 12px;
+    padding: 10px 16px;
     border-bottom: 1px solid var(--line);
   }
   ul > li:last-child {
@@ -216,12 +226,13 @@
     align-items: center;
     gap: 3px;
     padding: 1px 8px;
-    border: 1px solid var(--line);
+    border: 1px solid var(--line-strong);
     border-radius: 999px;
   }
   .steps li.done {
     color: var(--accent);
-    border-color: var(--accent);
+    border-color: transparent;
+    background: var(--accent-soft);
   }
   .steps li.current {
     color: var(--text);
@@ -245,15 +256,13 @@
     white-space: nowrap;
   }
   .sm {
-    width: 24px;
-    height: 24px;
+    width: 28px;
+    height: 28px;
   }
   progress {
     display: block;
     width: 100%;
-    height: 4px;
-    margin: 3px 0;
-    accent-color: var(--accent);
+    margin: 6px 0 4px;
   }
   small {
     color: var(--muted);

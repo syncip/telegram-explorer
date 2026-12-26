@@ -60,16 +60,21 @@
 <style>
   label {
     display: grid;
-    gap: 4px;
-    margin-bottom: 12px;
+    gap: 6px;
+    margin-bottom: 16px;
+    font-weight: 600;
+  }
+  label :is(input, select) {
+    font-weight: 400;
   }
   label.check {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 10px;
+    font-weight: 500;
   }
   p {
-    margin: 0 0 12px;
+    margin: 0 0 14px;
   }
   .note {
     color: var(--muted);
@@ -81,6 +86,6 @@
     display: flex;
     gap: 8px;
     justify-content: flex-end;
-    margin-top: 16px;
+    margin-top: 20px;
   }
 </style>
