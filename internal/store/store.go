@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"mime"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -36,6 +37,11 @@ var (
 	ErrExists   = errors.New("ein Eintrag mit diesem Namen existiert bereits")
 	ErrCycle    = errors.New("ein Ordner kann nicht in sich selbst verschoben werden")
 	ErrNotEmpty = errors.New("Ordner ist nicht leer")
+	// ErrChanged is returned when a file is no longer the version a caller
+	// wanted to replace.
+	ErrChanged = errors.New("die Datei wurde inzwischen geändert")
+	// ErrFolderGone is returned when the target folder was deleted.
+	ErrFolderGone = errors.New("der Zielordner wurde gelöscht")
 )
 
 const schema = `
@@ -547,34 +553,67 @@ func uniqueErr(err error) error {
 	return err
 }
 
-// Mkdir creates a folder.
-func (s *Store) Mkdir(parent int64, name string) (*Node, error) {
-	now := time.Now().Unix()
-	res, err := s.db.Exec(`INSERT INTO nodes(parent_id, name, is_dir, mtime, ctime) VALUES (?, ?, 1, ?, ?)`, parent, name, now, now)
-	if err != nil {
-		return nil, uniqueErr(err)
+// checkFolder makes sure that a folder exists and is not in the trash, nor any
+// folder above it. below, if set, must not be the folder or one above it.
+func checkFolder(tx *sql.Tx, id, below int64) error {
+	for first := true; id != 0; first = false {
+		if id == below {
+			return ErrCycle
+		}
+		var parent int64
+		var isDir, trashed bool
+		err := tx.QueryRow(`SELECT COALESCE(parent_id, 0), is_dir, trashed_at IS NOT NULL FROM nodes WHERE id = ?`, id).Scan(&parent, &isDir, &trashed)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			return ErrFolderGone
+		case err != nil:
+			return err
+		case first && !isDir:
+			return errors.New("Ziel ist kein Ordner")
+		case trashed:
+			return ErrFolderGone
+		}
+		id = parent
 	}
-	id, _ := res.LastInsertId()
-	return s.Get(id)
+	return nil
 }
 
-// InsertFile stores a new file. An existing file of that name goes to the trash
-// in the same transaction, so a name never points at nothing.
-func (s *Store) InsertFile(n *Node, replace bool) (*Node, error) {
+// occupant is the live node that has a name.
+type occupant struct {
+	id    int64
+	isDir bool
+	mtime int64
+}
+
+func occupantOf(tx *sql.Tx, parent int64, name string) (o occupant, err error) {
+	err = tx.QueryRow(`SELECT id, is_dir, mtime FROM nodes WHERE parent_id = ? AND name = ? AND trashed_at IS NULL`, parent, name).Scan(&o.id, &o.isDir, &o.mtime)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return o, err
+}
+
+// supersede moves a replaced file to the trash and hands its links on.
+func supersede(tx *sql.Tx, old, by int64) error {
+	if _, err := tx.Exec(`UPDATE nodes SET trashed_at = ? WHERE id = ?`, time.Now().Unix(), old); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`UPDATE shares SET node_id = ? WHERE node_id = ?`, by, old)
+	return err
+}
+
+// Mkdir creates a folder.
+func (s *Store) Mkdir(parent int64, name string) (*Node, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	now := time.Now().Unix()
-	if replace {
-		if _, err := tx.Exec(`UPDATE nodes SET trashed_at = ? WHERE parent_id = ? AND name = ? AND is_dir = 0 AND trashed_at IS NULL`, now, n.ParentID, n.Name); err != nil {
-			return nil, err
-		}
+	if err := checkFolder(tx, parent, 0); err != nil {
+		return nil, err
 	}
-	res, err := tx.Exec(`INSERT INTO nodes(parent_id, name, size, mime, encrypted, state, sha256, md5, wrapped_key, stage_path, mtime, ctime)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		n.ParentID, n.Name, n.Size, n.Mime, n.Encrypted, n.State, n.SHA256, n.MD5, n.WrappedKey, n.StagePath, n.MTime, now)
+	now := time.Now().Unix()
+	res, err := tx.Exec(`INSERT INTO nodes(parent_id, name, is_dir, mtime, ctime) VALUES (?, ?, 1, ?, ?)`, parent, name, now, now)
 	if err != nil {
 		return nil, uniqueErr(err)
 	}
@@ -585,29 +624,129 @@ func (s *Store) InsertFile(n *Node, replace bool) (*Node, error) {
 	return s.Get(id)
 }
 
-// Move renames and/or moves a node.
+// InsertFile stores a new file. An existing file of that name goes to the trash
+// in the same transaction, so a name never points at nothing, and its share
+// links move to the new one.
+func (s *Store) InsertFile(n *Node, replace bool) (*Node, error) {
+	return s.insertFile(n, replace, -1)
+}
+
+// InsertFileOver is like InsertFile, but only replaces the version with the id
+// old. If another one took its place, it changes nothing and returns ErrChanged.
+// With old = 0 the name must be free.
+func (s *Store) InsertFileOver(n *Node, old int64) (*Node, error) {
+	return s.insertFile(n, true, old)
+}
+
+func (s *Store) insertFile(n *Node, replace bool, expect int64) (*Node, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if err := checkFolder(tx, n.ParentID, 0); err != nil {
+		return nil, err
+	}
+	cur, err := occupantOf(tx, n.ParentID, n.Name)
+	if err != nil {
+		return nil, err
+	}
+	if expect >= 0 && cur.id != expect {
+		return nil, ErrChanged
+	}
+	now := time.Now().Unix()
+	mtime := n.MTime
+	if mtime == 0 {
+		// Sync clients compare whole seconds, so a new version always gets a
+		// later time than the one it replaces.
+		mtime = max(now, cur.mtime+1)
+	}
+	replace = replace && cur.id != 0 && !cur.isDir
+	if replace {
+		// The name has to be free before the new row takes it.
+		if _, err := tx.Exec(`UPDATE nodes SET trashed_at = ? WHERE id = ?`, now, cur.id); err != nil {
+			return nil, err
+		}
+	}
+	res, err := tx.Exec(`INSERT INTO nodes(parent_id, name, size, mime, encrypted, state, sha256, md5, wrapped_key, stage_path, mtime, ctime)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		n.ParentID, n.Name, n.Size, n.Mime, n.Encrypted, n.State, n.SHA256, n.MD5, n.WrappedKey, n.StagePath, mtime, now)
+	if err != nil {
+		return nil, uniqueErr(err)
+	}
+	id, _ := res.LastInsertId()
+	if replace {
+		if err := supersede(tx, cur.id, id); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return s.Get(id)
+}
+
+// Move renames and/or moves a node. A name that is taken is an error.
 func (s *Store) Move(id, newParent int64, newName string) error {
+	return s.move(id, newParent, newName, false)
+}
+
+// MoveOver is like Move, but a file replaces a file that has the name already,
+// in one step: nobody sees the name missing in between.
+func (s *Store) MoveOver(id, newParent int64, newName string) error {
+	return s.move(id, newParent, newName, true)
+}
+
+func (s *Store) move(id, newParent int64, newName string, replace bool) error {
 	if id == RootID {
 		return errors.New("der Stammordner kann nicht verändert werden")
 	}
-	for p := newParent; p != 0; {
-		if p == id {
-			return ErrCycle
-		}
-		n, err := s.Get(p)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := checkFolder(tx, newParent, id); err != nil {
+		return err
+	}
+	var isDir bool
+	var oldName, kind string
+	err = tx.QueryRow(`SELECT is_dir, name, mime FROM nodes WHERE id = ? AND trashed_at IS NULL`, id).Scan(&isDir, &oldName, &kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return err
+	}
+	if replace {
+		cur, err := occupantOf(tx, newParent, newName)
 		if err != nil {
 			return err
 		}
-		if !n.IsDir {
-			return errors.New("Ziel ist kein Ordner")
+		if cur.id != 0 && cur.id != id {
+			if cur.isDir || isDir {
+				return ErrExists
+			}
+			if err := supersede(tx, cur.id, id); err != nil {
+				return err
+			}
 		}
-		if n.TrashedAt != 0 {
-			return errors.New("der Zielordner liegt im Papierkorb")
-		}
-		p = n.ParentID
 	}
-	_, err := s.db.Exec(`UPDATE nodes SET parent_id = ?, name = ? WHERE id = ?`, newParent, newName, id)
-	return uniqueErr(err)
+	// Sync clients upload under a temporary name: the type follows the final one.
+	if !isDir && filepath.Ext(oldName) != filepath.Ext(newName) {
+		kind = MimeOf(newName)
+	}
+	if _, err := tx.Exec(`UPDATE nodes SET parent_id = ?, name = ?, mime = ? WHERE id = ?`, newParent, newName, kind, id); err != nil {
+		return uniqueErr(err)
+	}
+	return tx.Commit()
+}
+
+// MimeOf guesses a content type from the file name.
+func MimeOf(name string) string {
+	if t := mime.TypeByExtension(strings.ToLower(filepath.Ext(name))); t != "" {
+		return t
+	}
+	return "application/octet-stream"
 }
 
 // SetMTime updates the modification time.
@@ -706,7 +845,8 @@ func (s *Store) Versions(n *Node) ([]*Node, error) {
 }
 
 // SwapVersion makes an older version the current one. The current one moves to
-// the trash and its share links go along to the new one.
+// the trash and its share links go along to the new one. The restored version
+// gets a new time, or sync clients would take it for outdated.
 func (s *Store) SwapVersion(current, old int64) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -720,8 +860,9 @@ func (s *Store) SwapVersion(current, old int64) error {
 	if n, _ := res.RowsAffected(); n != 1 {
 		return ErrNotFound
 	}
-	res, err = tx.Exec(`UPDATE nodes SET trashed_at = NULL WHERE id = ? AND is_dir = 0 AND trashed_at IS NOT NULL
-		AND (parent_id, name) = (SELECT parent_id, name FROM nodes WHERE id = ?)`, old, current)
+	res, err = tx.Exec(`UPDATE nodes SET trashed_at = NULL,
+		mtime = MAX(CAST(strftime('%s', 'now') AS INTEGER), (SELECT mtime + 1 FROM nodes WHERE id = ?)) WHERE id = ? AND is_dir = 0 AND trashed_at IS NOT NULL
+		AND (parent_id, name) = (SELECT parent_id, name FROM nodes WHERE id = ?)`, current, old, current)
 	if err != nil {
 		return err
 	}
@@ -1126,11 +1267,4 @@ func (s *Store) StaleUploads(cutoff int64) ([]string, error) {
 // Alive reports whether a node and all its folders are outside the trash.
 func (s *Store) Alive(n *Node) bool {
 	return n.TrashedAt == 0 && s.alive(n)
-}
-
-// MoveShares hands the share links of one node to another, so a link keeps
-// working when a file is saved as a new version.
-func (s *Store) MoveShares(from, to int64) error {
-	_, err := s.db.Exec(`UPDATE shares SET node_id = ? WHERE node_id = ?`, to, from)
-	return err
 }

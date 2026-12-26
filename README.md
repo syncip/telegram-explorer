@@ -16,6 +16,7 @@ A self-hosted file manager with a Windows Explorer look that uses your own Teleg
 - [Configuration](#configuration)
 - [Reverse proxy](#reverse-proxy)
 - [Using it](#using-it)
+- [Text editor](#text-editor)
 - [SFTP](#sftp)
 - [WebDAV](#webdav)
 - [Download helpers](#download-helpers)
@@ -42,6 +43,7 @@ A self-hosted file manager with a Windows Explorer look that uses your own Teleg
 - **Notifications:** optional reminders in your own Telegram chat about new logins, stuck uploads, failed backups and missing files.
 - **Configurable columns:** date, type, size, encryption, sharing, state, file count, segment count, MD5 and SHA-256.
 - **Activity log:** uploads, downloads, shares, deletions, checks, logins, warnings and errors.
+- **Text editor:** notes in a live view like Obsidian's, as source, side by side or read only, with a formatting bar, outline, search and replace, pictures by paste or drop, and a comparison with older versions. Code is coloured for about every language. Several devices can type in one file at the same time.
 - **Trash and older versions:** deleted files stay for 30 days. A final delete also removes them from Telegram right away. Overwritten files keep their older versions just as long, and *Eigenschaften* brings one back.
 - **Automatic metadata backups:** an encrypted copy of the database is stored in your Telegram channel.
 - **Moving to another server:** one encrypted file holds everything the server knows. Restored on a new server, it carries on exactly where the old one stopped, see [Moving to another server](#moving-to-another-server).
@@ -211,6 +213,27 @@ To run without a proxy, set `TRUST_PROXY=0` and change the port line to `8080:80
 - **Lock the vault:** *Tresor sperren* forgets the key until the passphrase is entered again. Until then uploads, shares, SFTP and WebDAV pause. The settings can do this automatically after a time without use.
 - **Notifications:** switch them on under *Einstellungen*. They arrive as reminders in *Saved Messages* and contain file names in plain text.
 - **Log:** *Protokoll* can be filtered by level and category and keeps the latest 5,000 entries.
+
+## Text editor
+
+A double-click opens text files. Everything typed is saved by itself.
+
+- **Views for notes:** *Live* shows the finished formatting and the Markdown only where the cursor is. *Quelltext*, *Geteilt* and *Lesen* are in the list at the top.
+- **Shortcuts:** `Ctrl+B` bold, `Ctrl+I` italic, `Ctrl+K` link, `Ctrl+L` task, `Ctrl+E` code, `Ctrl+Alt+1` to `4` headings, `Ctrl+F` search and replace.
+- **Pictures and files:** paste them or drop them into a note. They are stored in the note's folder.
+- **Older versions:** the menu compares the text with an older version and restores it.
+
+### Together with Obsidian and other sync tools
+
+A file can be open in the editor while a sync tool reads and writes it over SFTP or WebDAV:
+
+- Whoever reads the file gets the text as it is in the editor at that moment.
+- An upload is merged with what was typed since that tool last read the file. If both changed the same words, both variants stay in the text. The editor shows a note about it, and the version before is under *Ältere Versionen*.
+- Tools that upload to a temporary name and then rename it over the original work, as do partial writes and appending.
+- Share links and encryption stay when a file is overwritten.
+- If a file is deleted while it is open, the editor offers to create it again. Unsaved text that no longer fits a changed file is stored next to it as `name (Entwurf)`.
+
+This protects files that are open in the editor, and for two minutes after it was closed. Otherwise the last upload wins, as on any file server, and the older version stays in the trash for 30 days. If the sync tool itself does not check for conflicts, let it sync before you go on writing on another device.
 
 ## SFTP
 

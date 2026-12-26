@@ -4,7 +4,7 @@
 import { autocompletion } from '@codemirror/autocomplete'
 import { Decoration, EditorView, MatchDecorator, ViewPlugin } from '@codemirror/view'
 
-const IMAGE = /\.(png|jpe?g|gif|webp|bmp|svg|avif)$/i
+export const IMAGE = /\.(png|jpe?g|gif|webp|bmp|svg|avif)$/i
 
 // Finding notes ---------------------------------------------------------------
 
@@ -57,6 +57,9 @@ const theme = EditorView.baseTheme({
   '.cm-wikilink': { color: 'var(--accent, #4c6ef5)', textDecoration: 'underline', textUnderlineOffset: '3px' },
   '.cm-tag': { color: 'var(--accent, #4c6ef5)', background: 'color-mix(in srgb, currentColor 12%, transparent)', borderRadius: '4px' },
 })
+
+/** Takes a new file into account that a link could not find before. */
+export const forgetNotes = () => cache.clear()
 
 function linkAt(view, pos) {
   const line = view.state.doc.lineAt(pos)
@@ -158,6 +161,15 @@ export function obsidianMarkdown(md) {
     }
     return `<a class="wikilink" href="#" data-note="${esc(file)}">${esc((alias ?? target).trim())}</a>`
   }
+
+  md.inline.ruler.before('emphasis', 'highlight', (state, silent) => {
+    const m = /^==(?=\S)([^=\n]+)==/.exec(state.src.slice(state.pos, state.pos + 2000))
+    if (!m) return false
+    if (!silent) state.push('highlight', '', 0).content = m[1]
+    state.pos += m[0].length
+    return true
+  })
+  md.renderer.rules.highlight = (tokens, idx) => `<mark>${esc(tokens[idx].content)}</mark>`
 
   md.inline.ruler.push('tag', (state, silent) => {
     if (state.src.charCodeAt(state.pos) !== 0x23) return false

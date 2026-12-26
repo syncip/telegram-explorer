@@ -24,10 +24,35 @@ func (s *Server) restorePart() string {
 	return filepath.Join(s.Engine.DataDir(), "restore-upload.part")
 }
 
-// fullBackup streams an encrypted copy of the whole data directory. With
-// move=1 the server shuts down afterwards and stays locked when it comes back.
+const moveTicketTTL = time.Minute
+
+// startMove hands out a ticket for one backup that shuts the server down. The
+// download itself has to be a plain GET, which any picture or link in a note
+// could send as well; asking for the ticket takes a request they cannot make.
+func (s *Server) startMove(w http.ResponseWriter, r *http.Request) error {
+	s.moves.Range(func(k, exp any) bool {
+		if time.Now().After(exp.(time.Time)) {
+			s.moves.Delete(k)
+		}
+		return true
+	})
+	ticket := auth.Token(24)
+	s.moves.Store(ticket, time.Now().Add(moveTicketTTL))
+	return writeJSON(w, map[string]string{"ticket": ticket})
+}
+
+// fullBackup streams an encrypted copy of the whole data directory. With a
+// ticket from startMove in move the server shuts down afterwards and stays
+// locked when it comes back.
 func (s *Server) fullBackup(w http.ResponseWriter, r *http.Request) error {
-	move := r.URL.Query().Get("move") == "1"
+	ticket := r.URL.Query().Get("move")
+	move := ticket != ""
+	if move {
+		exp, ok := s.moves.LoadAndDelete(ticket)
+		if !ok || time.Now().After(exp.(time.Time)) {
+			return httpError{http.StatusForbidden, "Der Umzug muss in den Einstellungen gestartet werden."}
+		}
+	}
 	// Editor sessions write what they have, so it is in the backup.
 	s.liveInit()
 	s.live.mu.Lock()

@@ -30,12 +30,13 @@ import (
 )
 
 type env struct {
-	t      *testing.T
-	srv    *httptest.Server
-	client *http.Client
-	engine *files.Engine
-	auth   *auth.Manager
-	server *Server
+	t         *testing.T
+	srv       *httptest.Server
+	client    *http.Client
+	engine    *files.Engine
+	auth      *auth.Manager
+	server    *Server
+	sftpAddrs []string
 }
 
 func newEnv(t *testing.T) *env {

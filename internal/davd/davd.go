@@ -129,10 +129,22 @@ func (s *Server) stop() {
 	log.Print("WebDAV beendet")
 }
 
+// clientKey is the context key of what tells sync clients apart.
+type clientKey struct{}
+
+func clientOf(ctx context.Context) string {
+	name, _ := ctx.Value(clientKey{}).(string)
+	return name
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !s.authorized(w, r) {
 		return
 	}
+	// A browser would run the script of a stored web page here, with access to
+	// every file. The sandbox lets it show pages but not run them.
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; sandbox")
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		// Spares the handler from sniffing the content out of Telegram.
 		w.Header().Set("Content-Type", files.MimeOf(r.URL.Path))
@@ -140,7 +152,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	dav := s.dav
 	s.mu.Unlock()
-	dav.ServeHTTP(w, r)
+	host, _, _ := net.SplitHostPort(r.RemoteAddr)
+	dav.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), clientKey{}, "webdav "+host+" "+r.UserAgent())))
 }
 
 func (s *Server) authorized(w http.ResponseWriter, r *http.Request) bool {

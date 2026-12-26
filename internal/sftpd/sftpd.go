@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"os"
 	"path"
@@ -38,6 +39,37 @@ type Server struct {
 	cfg      *ssh.ServerConfig
 	listener net.Listener
 	conns    map[net.Conn]struct{}
+	waiting  map[string]int // connections per address that did not log in yet
+	queue    int            // all of them together
+}
+
+// Connections cost memory before anyone logs in, so they are limited. Whoever
+// is logged in does not count.
+const (
+	maxLoginsPerHost = 16
+	maxLogins        = 256
+)
+
+// admit takes a place for a connection that still has to log in.
+func (s *Server) admit(host string) (leave func(), ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.waiting[host] >= maxLoginsPerHost || s.queue >= maxLogins {
+		return nil, false
+	}
+	if s.waiting == nil {
+		s.waiting = map[string]int{}
+	}
+	s.waiting[host]++
+	s.queue++
+	return sync.OnceFunc(func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.queue--
+		if s.waiting[host]--; s.waiting[host] == 0 {
+			delete(s.waiting, host)
+		}
+	}), true
 }
 
 // hostKey loads the persistent key, so clients do not see a changed server
@@ -212,12 +244,18 @@ func hostOf(a net.Addr) string {
 
 func (s *Server) serve(ctx context.Context, conn net.Conn, cfg *ssh.ServerConfig) {
 	defer conn.Close()
+	leave, ok := s.admit(auth.IPKey(hostOf(conn.RemoteAddr())))
+	if !ok {
+		return
+	}
+	defer leave()
 	conn.SetDeadline(time.Now().Add(30 * time.Second))
 	sc, chans, reqs, err := ssh.NewServerConn(conn, cfg)
 	if err != nil {
 		return
 	}
 	defer sc.Close()
+	leave()
 	conn.SetDeadline(time.Time{})
 	if sc.Permissions != nil && sc.Permissions.Extensions["key"] != "" {
 		s.Engine.Store.Log(store.LevelInfo, store.KindLogin, "SFTP-Anmeldung mit Schlüssel von %s", hostOf(conn.RemoteAddr()))
@@ -237,7 +275,7 @@ func (s *Server) serve(ctx context.Context, conn net.Conn, cfg *ssh.ServerConfig
 				ok := req.Type == "subsystem" && len(req.Payload) > 4 && string(req.Payload[4:]) == "sftp"
 				req.Reply(ok, nil)
 				if ok {
-					s.session(ctx, channel)
+					s.session(ctx, channel, hostOf(conn.RemoteAddr())+" "+string(sc.ClientVersion()))
 					return
 				}
 			}
@@ -245,11 +283,11 @@ func (s *Server) serve(ctx context.Context, conn net.Conn, cfg *ssh.ServerConfig
 	}
 }
 
-func (s *Server) session(ctx context.Context, channel ssh.Channel) {
+func (s *Server) session(ctx context.Context, channel ssh.Channel, client string) {
 	defer channel.Close()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	h := &handler{e: s.Engine, ctx: ctx}
+	h := &handler{e: s.Engine, ctx: ctx, client: "sftp " + client, writers: map[string]*writer{}, readers: map[string]*reader{}}
 	srv := sftp.NewRequestServer(channel, sftp.Handlers{FileGet: h, FilePut: h, FileCmd: h, FileList: h})
 	defer srv.Close()
 	if err := srv.Serve(); err != nil && !errors.Is(err, io.EOF) {
@@ -257,9 +295,38 @@ func (s *Server) session(ctx context.Context, channel ssh.Channel) {
 	}
 }
 
+// handler serves one SFTP session.
 type handler struct {
-	e   *files.Engine
-	ctx context.Context
+	e      *files.Engine
+	ctx    context.Context
+	client string // tells sync clients apart
+
+	// The library turns requests on an open handle into requests on its path.
+	// These maps lead back to what is open there.
+	mu      sync.Mutex
+	writers map[string]*writer
+	readers map[string]*reader
+}
+
+func (h *handler) writerAt(p string) *writer {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.writers[path.Clean("/"+p)]
+}
+
+func (h *handler) readerAt(p string) *reader {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.readers[path.Clean("/"+p)]
+}
+
+// current finds a file after the live editor has stored what it holds of it.
+func (h *handler) current(p string) (*store.Node, error) {
+	n, err := h.resolve(p)
+	if err == nil && !n.IsDir && h.e.Editing.Fresh(n.ParentID) {
+		return h.resolve(p)
+	}
+	return n, err
 }
 
 // resolve walks an absolute path.
@@ -293,17 +360,50 @@ func (h *handler) parentOf(p string) (*store.Node, string, error) {
 
 // Fileread implements sftp.FileReader.
 func (h *handler) Fileread(r *sftp.Request) (io.ReaderAt, error) {
-	n, err := h.resolve(r.Filepath)
+	n, err := h.current(r.Filepath)
 	if err != nil {
 		return nil, err
 	}
+	f, err := h.e.Open(h.ctx, n)
+	if err != nil {
+		return nil, err
+	}
+	h.e.Editing.Fetched(n.ID, h.client)
 	h.e.Store.Log(store.LevelInfo, store.KindDownload, "„%s“ per SFTP geöffnet", n.Name)
-	return h.e.Open(h.ctx, n)
+	out := &reader{Reader: f, h: h, n: n, path: path.Clean("/" + r.Filepath)}
+	h.mu.Lock()
+	h.readers[out.path] = out
+	h.mu.Unlock()
+	return out, nil
 }
 
-// Filewrite implements sftp.FileWriter. Telegram blobs are immutable, so data is
+// reader stays on the version it was opened with, even if the file is replaced.
+type reader struct {
+	*files.Reader
+	h    *handler
+	n    *store.Node
+	path string
+}
+
+func (r *reader) Close() error {
+	r.h.mu.Lock()
+	if r.h.readers[r.path] == r {
+		delete(r.h.readers, r.path)
+	}
+	r.h.mu.Unlock()
+	return r.Reader.Close()
+}
+
+// Filewrite implements sftp.FileWriter.
+func (h *handler) Filewrite(r *sftp.Request) (io.WriterAt, error) { return h.openWrite(r) }
+
+// OpenFile implements sftp.OpenFileWriter, for handles that read and write.
+func (h *handler) OpenFile(r *sftp.Request) (sftp.WriterAtReaderAt, error) { return h.openWrite(r) }
+
+// openWrite opens a file for writing. Telegram blobs are immutable, so data is
 // collected on disk and committed as a new version when the client closes.
-func (h *handler) Filewrite(r *sftp.Request) (io.WriterAt, error) {
+func (h *handler) openWrite(r *sftp.Request) (*writer, error) {
+	flags := r.Pflags()
 	parent, name, err := h.parentOf(r.Filepath)
 	if err != nil {
 		return nil, err
@@ -311,39 +411,137 @@ func (h *handler) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 	if err := files.ValidName(name); err != nil {
 		return nil, err
 	}
-	if existing, err := h.e.Store.Child(parent.ID, name); err == nil && existing.IsDir {
-		return nil, os.ErrInvalid
-	}
-	f, err := h.e.NewStageFile()
-	if err != nil {
+	existing, err := h.e.Store.Child(parent.ID, name)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		existing = nil
+		if !flags.Creat {
+			return nil, os.ErrNotExist
+		}
+	case err != nil:
 		return nil, err
+	case existing.IsDir:
+		return nil, os.ErrInvalid
+	case flags.Creat && flags.Excl:
+		return nil, os.ErrExist
 	}
 	encrypted, err := h.e.Store.EncryptByDefault(parent.ID)
 	if err != nil {
-		f.Close()
-		os.Remove(f.Name())
 		return nil, err
 	}
-	return &writer{File: f, h: h, parent: parent.ID, name: name, encrypted: encrypted}, nil
+	w := &writer{h: h, path: path.Clean("/" + r.Filepath), parent: parent.ID, name: name, encrypted: encrypted, changed: true}
+	if existing != nil {
+		// Whoever encrypted this file on purpose must not lose that by a sync.
+		w.encrypted = encrypted || existing.Encrypted
+	}
+	if w.File, err = h.e.NewStageFile(); err != nil {
+		return nil, err
+	}
+	if existing != nil && !flags.Trunc {
+		// Only parts may be written, so the rest has to be there already.
+		if err := h.preload(w, parent.ID, name); err != nil {
+			w.File.Close()
+			os.Remove(w.File.Name())
+			return nil, err
+		}
+		w.changed = false
+		if flags.Append {
+			w.appendTo = w.loaded
+		}
+	}
+	h.mu.Lock()
+	h.writers[w.path] = w
+	h.mu.Unlock()
+	return w, nil
+}
+
+func (h *handler) preload(w *writer, parent int64, name string) error {
+	h.e.Editing.Fresh(parent)
+	n, err := h.e.Store.Child(parent, name)
+	if err != nil {
+		return err
+	}
+	if err := h.e.CheckSpace(n.Size); err != nil {
+		return err
+	}
+	f, err := h.e.Open(h.ctx, n)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h.e.Editing.Fetched(n.ID, h.client)
+	w.loaded, err = io.Copy(w.File, f)
+	return err
 }
 
 type writer struct {
 	*os.File
 	h         *handler
+	path      string
 	parent    int64
 	name      string
 	encrypted bool
+	loaded    int64 // size of the old content
+	appendTo  int64 // with the append flag: where new data starts
 	once      sync.Once
 	err       error
 	failed    atomic.Pointer[error]
+
+	mu      sync.Mutex
+	changed bool
+	mtime   int64
 }
 
 func (w *writer) WriteAt(p []byte, off int64) (int, error) {
+	if off < w.appendTo {
+		// Clients that rely on the append flag count from zero.
+		off += w.appendTo
+	}
+	w.mu.Lock()
+	w.changed = true
+	w.mu.Unlock()
 	n, err := w.File.WriteAt(p, off)
 	if err != nil {
 		w.TransferError(err)
 	}
 	return n, err
+}
+
+// setstat applies attributes to the file while it is still open.
+func (w *writer) setstat(flags sftp.FileAttrFlags, attrs *sftp.FileStat) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if flags.Size {
+		if attrs.Size > math.MaxInt64 {
+			return os.ErrInvalid
+		}
+		if err := w.h.e.CheckSpace(int64(attrs.Size)); err != nil {
+			return err
+		}
+		if err := w.File.Truncate(int64(attrs.Size)); err != nil {
+			return err
+		}
+		w.changed = true
+	}
+	if flags.Acmodtime {
+		w.mtime = int64(attrs.Mtime)
+	}
+	return nil
+}
+
+// info describes the file as it will be.
+func (w *writer) info() (os.FileInfo, error) {
+	st, err := w.File.Stat()
+	if err != nil {
+		return nil, err
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n := &store.Node{Name: w.name, Size: st.Size(), MTime: w.mtime}
+	if n.MTime == 0 {
+		n.MTime = st.ModTime().Unix()
+	}
+	return info{n}, nil
 }
 
 // TransferError is called when the connection ends before the client closed the
@@ -353,6 +551,11 @@ func (w *writer) TransferError(err error) { w.failed.Store(&err) }
 // Close commits the file exactly once.
 func (w *writer) Close() error {
 	w.once.Do(func() {
+		w.h.mu.Lock()
+		if w.h.writers[w.path] == w {
+			delete(w.h.writers, w.path)
+		}
+		w.h.mu.Unlock()
 		if failed := w.failed.Load(); failed != nil {
 			w.File.Close()
 			os.Remove(w.File.Name())
@@ -364,13 +567,27 @@ func (w *writer) Close() error {
 			os.Remove(w.File.Name())
 			return
 		}
-		_, w.err = w.h.e.Commit(w.parent, w.name, w.File.Name(), w.encrypted, 0, true)
+		w.mu.Lock()
+		changed, mtime := w.changed, w.mtime
+		w.mu.Unlock()
+		if !changed {
+			os.Remove(w.File.Name())
+			if mtime != 0 {
+				if n, err := w.h.e.Store.Child(w.parent, w.name); err == nil {
+					w.err = w.h.e.Store.SetMTime(n.ID, mtime)
+				}
+			}
+			return
+		}
+		var n *store.Node
+		n, w.err = w.h.e.Commit(w.parent, w.name, w.File.Name(), w.encrypted, mtime, true)
 		if w.err != nil {
 			os.Remove(w.File.Name())
 			w.h.e.Store.Log(store.LevelError, store.KindUpload, "SFTP-Upload „%s“ fehlgeschlagen: %v", w.name, w.err)
 			return
 		}
 		w.h.e.Store.Log(store.LevelInfo, store.KindUpload, "„%s“ per SFTP hochgeladen", w.name)
+		w.h.e.Editing.Stored(n.ID, w.h.client)
 	})
 	return w.err
 }
@@ -379,12 +596,7 @@ func (w *writer) Close() error {
 func (h *handler) Filecmd(r *sftp.Request) error {
 	switch r.Method {
 	case "Setstat":
-		if attrs := r.Attributes(); r.AttrFlags().Acmodtime {
-			if n, err := h.resolve(r.Filepath); err == nil {
-				return h.e.Store.SetMTime(n.ID, int64(attrs.Mtime))
-			}
-		}
-		return nil
+		return h.setstat(r)
 	case "Mkdir":
 		parent, name, err := h.parentOf(r.Filepath)
 		if err != nil {
@@ -395,26 +607,9 @@ func (h *handler) Filecmd(r *sftp.Request) error {
 		}
 		_, err = h.e.Store.Mkdir(parent.ID, name)
 		return mapErr(err)
-	case "Rename", "PosixRename":
-		n, err := h.resolve(r.Filepath)
-		if err != nil {
-			return err
-		}
-		parent, name, err := h.parentOf(r.Target)
-		if err != nil {
-			return err
-		}
-		if err := files.ValidName(name); err != nil {
-			return err
-		}
-		if r.Method == "PosixRename" {
-			if old, err := h.e.Store.Child(parent.ID, name); err == nil && !old.IsDir && old.ID != n.ID {
-				if err := h.e.Delete(old.ID); err != nil {
-					return err
-				}
-			}
-		}
-		return mapErr(h.e.Store.Move(n.ID, parent.ID, name))
+	case "Rename":
+		_, err := h.rename(r, h.e.Store.Move)
+		return err
 	case "Remove":
 		n, err := h.resolve(r.Filepath)
 		if err != nil {
@@ -441,6 +636,73 @@ func (h *handler) Filecmd(r *sftp.Request) error {
 	return sftp.ErrSSHFxOpUnsupported
 }
 
+// PosixRename implements sftp.PosixRenameFileCmder: a rename that replaces an
+// existing file in one step. Sync tools upload to a temporary name and rely on
+// it, so nobody ever sees half a file.
+func (h *handler) PosixRename(r *sftp.Request) error {
+	n, err := h.rename(r, h.e.Store.MoveOver)
+	if err == nil && !n.IsDir {
+		h.e.Editing.Stored(n.ID, h.client)
+	}
+	return err
+}
+
+func (h *handler) rename(r *sftp.Request, move func(id, parent int64, name string) error) (*store.Node, error) {
+	n, err := h.resolve(r.Filepath)
+	if err != nil {
+		return nil, err
+	}
+	parent, name, err := h.parentOf(r.Target)
+	if err != nil {
+		return nil, err
+	}
+	if err := files.ValidName(name); err != nil {
+		return nil, err
+	}
+	return n, mapErr(move(n.ID, parent.ID, name))
+}
+
+func (h *handler) setstat(r *sftp.Request) error {
+	flags, attrs := r.AttrFlags(), r.Attributes()
+	if attrs == nil {
+		return os.ErrInvalid
+	}
+	if w := h.writerAt(r.Filepath); w != nil {
+		return w.setstat(flags, attrs)
+	}
+	n, err := h.resolve(r.Filepath)
+	if err != nil {
+		return err
+	}
+	if flags.Size && int64(attrs.Size) != n.Size {
+		if n.IsDir {
+			return os.ErrInvalid
+		}
+		if err := h.resize(r.Filepath, flags, attrs); err != nil {
+			return err
+		}
+		return nil
+	}
+	if flags.Acmodtime {
+		return h.e.Store.SetMTime(n.ID, int64(attrs.Mtime))
+	}
+	return nil
+}
+
+// resize changes the size of a file that is not open.
+func (h *handler) resize(p string, flags sftp.FileAttrFlags, attrs *sftp.FileStat) error {
+	open := sftp.NewRequest("Open", p)
+	open.Flags = 0x02 // write, keeping the content
+	w, err := h.openWrite(open)
+	if err != nil {
+		return err
+	}
+	if err := w.setstat(flags, attrs); err != nil {
+		w.TransferError(err)
+	}
+	return w.Close()
+}
+
 func mapErr(err error) error {
 	if errors.Is(err, store.ErrExists) {
 		return os.ErrExist
@@ -456,6 +718,7 @@ func (h *handler) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 		if err != nil {
 			return nil, err
 		}
+		h.e.Editing.Fresh(n.ID)
 		children, err := h.e.Store.List(n.ID)
 		if err != nil {
 			return nil, err
@@ -466,7 +729,14 @@ func (h *handler) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 		}
 		return out, nil
 	case "Stat":
-		n, err := h.resolve(r.Filepath)
+		if w := h.writerAt(r.Filepath); w != nil {
+			i, err := w.info()
+			return listAt{i}, err
+		}
+		if f := h.readerAt(r.Filepath); f != nil {
+			return listAt{info{f.n}}, nil
+		}
+		n, err := h.current(r.Filepath)
 		if err != nil {
 			return nil, err
 		}

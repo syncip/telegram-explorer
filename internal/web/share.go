@@ -10,7 +10,10 @@ import (
 	"telegram-explorer/internal/store"
 )
 
-const grantTTL = 12 * time.Hour
+const (
+	grantTTL    = 12 * time.Hour
+	formTimeout = 10 * time.Second
+)
 
 var sharePage = template.Must(template.New("share").Parse(`<!doctype html>
 <html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -129,6 +132,12 @@ func (s *Server) shareUnlock(w http.ResponseWriter, r *http.Request) {
 		s.renderShare(w, http.StatusNotFound, shareView{Gone: true})
 		return
 	}
+	// The form comes first: while a slow one trickled in, it would hold a
+	// place in the queue that logins wait in too.
+	http.NewResponseController(w).SetReadDeadline(time.Now().Add(formTimeout))
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	password := r.PostFormValue("password")
+	http.NewResponseController(w).SetReadDeadline(time.Time{})
 	key := "share:" + sh.Token + ":" + auth.IPKey(s.clientIP(r))
 	leave, wait := s.Auth.Limiter.Enter(key)
 	if wait > 0 {
@@ -136,8 +145,7 @@ func (s *Server) shareUnlock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer leave()
-	r.Body = http.MaxBytesReader(w, r.Body, 4096)
-	if sh.PasswordHash == "" || !auth.CheckHash(sh.PasswordHash, r.FormValue("password")) {
+	if sh.PasswordHash == "" || !auth.CheckHash(sh.PasswordHash, password) {
 		s.Auth.Limiter.Fail(key)
 		s.Engine.Store.Log(store.LevelWarn, store.KindShare, "Falsches Kennwort für Freigabe „%s“ von %s", sh.Name, s.clientIP(r))
 		s.renderShareState(w, r, sh, "Kennwort ist falsch.")

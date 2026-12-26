@@ -39,7 +39,8 @@ func (s *Server) saveContent(w http.ResponseWriter, r *http.Request) error {
 	if err != nil || !s.Engine.Store.Alive(parent) {
 		return httpError{http.StatusConflict, "Der Ordner der Datei wurde gelöscht."}
 	}
-	if !s.Engine.Store.Alive(n) && r.URL.Query().Get("force") != "1" {
+	force := r.URL.Query().Get("force") == "1"
+	conflict := func() error {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusConflict)
 		out := map[string]any{"error": "Die Datei wurde inzwischen woanders geändert oder gelöscht."}
@@ -47,6 +48,9 @@ func (s *Server) saveContent(w http.ResponseWriter, r *http.Request) error {
 			out["current"] = cur.ID
 		}
 		return writeJSON(w, out)
+	}
+	if !s.Engine.Store.Alive(n) && !force {
+		return conflict()
 	}
 	if s.Engine.Vault() == nil {
 		return files.ErrLocked
@@ -59,18 +63,33 @@ func (s *Server) saveContent(w http.ResponseWriter, r *http.Request) error {
 	if len(data) > maxEdit {
 		return httpError{http.StatusRequestEntityTooLarge, "Die Datei ist zu groß für den Editor (höchstens 10 MB)."}
 	}
-	node, err := s.storeText(n, data)
+	var node *store.Node
+	for range 5 {
+		// Forced, it replaces whatever has the name now.
+		old := n
+		if cur, cerr := s.Engine.Store.Child(n.ParentID, n.Name); force && cerr == nil && !cur.IsDir {
+			old = cur
+		}
+		if node, err = s.storeText(old, data); !force || !errors.Is(err, store.ErrChanged) {
+			break
+		}
+	}
+	if errors.Is(err, store.ErrChanged) {
+		return conflict()
+	}
 	if err != nil {
 		return err
 	}
+	s.Stored(node.ID, "")
 	s.Engine.Store.Log(store.LevelInfo, store.KindUpload, "„%s“ im Editor gespeichert (%d Bytes)", n.Name, len(data))
 	return writeJSON(w, node)
 }
 
-// storeText stores data as the new version of the file n was edited from, in
-// the folder and under the name n has now. Whatever file has that name moves
-// to the trash, and its share links move to the new version.
-func (s *Server) storeText(n *store.Node, data []byte) (*store.Node, error) {
+// storeText stores data as the new version of old, in the folder and under the
+// name old has. The old version moves to the trash and its share links to the
+// new one. If old is no longer the current version, it returns store.ErrChanged;
+// if old is in the trash, the name must be free.
+func (s *Server) storeText(old *store.Node, data []byte) (*store.Node, error) {
 	f, err := s.Engine.NewStageFile()
 	if err != nil {
 		return nil, err
@@ -79,24 +98,19 @@ func (s *Server) storeText(n *store.Node, data []byte) (*store.Node, error) {
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
-	if err != nil {
-		os.Remove(f.Name())
-		return nil, err
-	}
-	// The live file may differ from the edited one after a forced save.
-	old := n
-	if cur, err := s.Engine.Store.Child(n.ParentID, n.Name); err == nil && !cur.IsDir {
-		old = cur
-	}
-	node, err := s.Engine.Commit(n.ParentID, n.Name, f.Name(), old.Encrypted, 0, true)
-	if err != nil {
-		os.Remove(f.Name())
-		return nil, err
-	}
-	if old.TrashedAt == 0 {
-		if err := s.Engine.Store.MoveShares(old.ID, node.ID); err != nil {
-			return nil, err
+	var node *store.Node
+	if err == nil {
+		expect := old.ID
+		if old.TrashedAt != 0 {
+			expect = 0
 		}
+		node, err = s.Engine.CommitOver(expect, old.ParentID, old.Name, f.Name(), old.Encrypted)
+	}
+	if err != nil {
+		os.Remove(f.Name())
+		return nil, err
+	}
+	if old.TrashedAt == 0 && old.ID != 0 {
 		s.Thumbs.Remove(old.ID)
 	}
 	if node.StagePath != "" {

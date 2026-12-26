@@ -39,6 +39,22 @@ func (fs *fileSystem) resolve(p string) (*store.Node, error) {
 	return cur, nil
 }
 
+// current finds a file after the live editor has stored what it holds of it.
+func (fs *fileSystem) current(p string) (*store.Node, error) {
+	n, err := fs.resolve(p)
+	if err != nil {
+		return nil, err
+	}
+	folder := n.ParentID
+	if n.IsDir {
+		folder = n.ID
+	}
+	if fs.e.Editing.Fresh(folder) {
+		return fs.resolve(p)
+	}
+	return n, nil
+}
+
 func (fs *fileSystem) parentOf(p string) (*store.Node, string, error) {
 	clean := path.Clean("/" + p)
 	if clean == "/" {
@@ -79,9 +95,9 @@ func (fs *fileSystem) Mkdir(ctx context.Context, name string, perm os.FileMode) 
 
 func (fs *fileSystem) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
 	if flag&(os.O_WRONLY|os.O_RDWR) != 0 {
-		return fs.create(name, flag)
+		return fs.create(ctx, name, flag)
 	}
-	n, err := fs.resolve(name)
+	n, err := fs.current(name)
 	if err != nil {
 		return nil, err
 	}
@@ -92,7 +108,7 @@ func (fs *fileSystem) OpenFile(ctx context.Context, name string, flag int, perm 
 	return &readFile{fs: fs, n: n, ctx: ctx}, nil
 }
 
-func (fs *fileSystem) create(name string, flag int) (webdav.File, error) {
+func (fs *fileSystem) create(ctx context.Context, name string, flag int) (webdav.File, error) {
 	parent, base, err := fs.parentOf(name)
 	if err != nil {
 		return nil, err
@@ -111,11 +127,13 @@ func (fs *fileSystem) create(name string, flag int) (webdav.File, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Whoever encrypted this file on purpose must not lose that by a sync.
+	encrypted = encrypted || existing != nil && existing.Encrypted
 	f, err := fs.e.NewStageFile()
 	if err != nil {
 		return nil, err
 	}
-	return &writeFile{File: f, fs: fs, parent: parent.ID, name: base, encrypted: encrypted}, nil
+	return &writeFile{File: f, fs: fs, parent: parent.ID, name: base, encrypted: encrypted, client: clientOf(ctx)}, nil
 }
 
 func (fs *fileSystem) RemoveAll(ctx context.Context, name string) error {
@@ -145,7 +163,7 @@ func (fs *fileSystem) Rename(ctx context.Context, oldName, newName string) error
 }
 
 func (fs *fileSystem) Stat(ctx context.Context, name string) (os.FileInfo, error) {
-	n, err := fs.resolve(name)
+	n, err := fs.current(name)
 	if err != nil {
 		return nil, err
 	}
@@ -177,6 +195,7 @@ func (f *readFile) reader() (*files.Reader, error) {
 		f.r = r
 	}
 	if !f.logged {
+		f.fs.e.Editing.Fetched(f.n.ID, clientOf(f.ctx))
 		f.logged = true
 		f.fs.e.Store.Log(store.LevelInfo, store.KindDownload, "„%s“ per WebDAV geöffnet", f.n.Name)
 	}
@@ -271,6 +290,7 @@ type writeFile struct {
 	parent    int64
 	name      string
 	encrypted bool
+	client    string
 	once      sync.Once
 	err       error
 	failed    error
@@ -317,13 +337,15 @@ func (w *writeFile) Close() error {
 			os.Remove(w.File.Name())
 			return
 		}
-		_, w.err = w.fs.e.Commit(w.parent, w.name, w.File.Name(), w.encrypted, 0, true)
+		var n *store.Node
+		n, w.err = w.fs.e.Commit(w.parent, w.name, w.File.Name(), w.encrypted, 0, true)
 		if w.err != nil {
 			os.Remove(w.File.Name())
 			w.fs.e.Store.Log(store.LevelError, store.KindUpload, "WebDAV-Upload „%s“ fehlgeschlagen: %v", w.name, w.err)
 			return
 		}
 		w.fs.e.Store.Log(store.LevelInfo, store.KindUpload, "„%s“ per WebDAV hochgeladen", w.name)
+		w.fs.e.Editing.Stored(n.ID, w.client)
 	})
 	return w.err
 }

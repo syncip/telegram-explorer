@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"mime"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -85,6 +84,8 @@ type Engine struct {
 	// stageMu keeps a full backup from seeing a file as pending whose stage
 	// file is already gone.
 	stageMu sync.Mutex
+	// Editing is the live editor.
+	Editing Editing
 	// OnPurge is told which files were deleted for good.
 	OnPurge func(ids []int64)
 	// OnIdleLock locks the server after the time set with SetAutoLock.
@@ -109,7 +110,7 @@ func New(s *store.Store, b Backend, dataDir string) (*Engine, error) {
 	if err := s.RebaseStage(dir); err != nil {
 		return nil, err
 	}
-	return &Engine{Store: s, Backend: b, Dir: dir, BlockParts: DefaultBlockParts, ctx: context.Background(),
+	return &Engine{Store: s, Backend: b, Dir: dir, BlockParts: DefaultBlockParts, ctx: context.Background(), Editing: noEditing{},
 		wake: make(chan struct{}, 1), clean: make(chan struct{}, 1)}, nil
 }
 
@@ -147,8 +148,19 @@ func (e *Engine) StagePath(uploadID string) string {
 }
 
 // Commit turns a complete stage file into a file node and queues its upload.
-// The stage file belongs to the engine afterwards.
+// The stage file belongs to the engine afterwards. Without an mtime the file
+// gets the current time.
 func (e *Engine) Commit(parent int64, name, stagePath string, encrypted bool, mtime int64, replace bool) (*store.Node, error) {
+	return e.commit(parent, name, stagePath, encrypted, mtime, func(n *store.Node) (*store.Node, error) { return e.Store.InsertFile(n, replace) })
+}
+
+// CommitOver is like Commit, but only replaces the version with the id old and
+// returns store.ErrChanged if another one took its place.
+func (e *Engine) CommitOver(old, parent int64, name, stagePath string, encrypted bool) (*store.Node, error) {
+	return e.commit(parent, name, stagePath, encrypted, 0, func(n *store.Node) (*store.Node, error) { return e.Store.InsertFileOver(n, old) })
+}
+
+func (e *Engine) commit(parent int64, name, stagePath string, encrypted bool, mtime int64, insert func(*store.Node) (*store.Node, error)) (*store.Node, error) {
 	if err := ValidName(name); err != nil {
 		return nil, err
 	}
@@ -162,9 +174,6 @@ func (e *Engine) Commit(parent int64, name, stagePath string, encrypted bool, mt
 	}
 	// The checksums follow in the background: hashing gigabytes here would
 	// keep the client waiting longer than a proxy like Cloudflare allows.
-	if mtime == 0 {
-		mtime = time.Now().Unix()
-	}
 	n := &store.Node{ParentID: parent, Name: name, Size: info.Size(), Mime: MimeOf(name), Encrypted: encrypted,
 		State: store.StatePending, StagePath: stagePath, MTime: mtime}
 	if n.Size == 0 {
@@ -175,7 +184,7 @@ func (e *Engine) Commit(parent int64, name, stagePath string, encrypted bool, mt
 			return nil, err
 		}
 	}
-	created, err := e.Store.InsertFile(n, replace)
+	created, err := insert(n)
 	if err != nil {
 		return nil, err
 	}
@@ -184,6 +193,35 @@ func (e *Engine) Commit(parent int64, name, stagePath string, encrypted bool, mt
 	}
 	e.Wake()
 	return created, nil
+}
+
+// Editing connects the live editor with the other ways to a file, so that a
+// sync client and the editor see each other's changes at once. client tells
+// clients apart; it is empty when unknown.
+type Editing interface {
+	// Fresh stores what the editor has not stored yet in a folder, before a
+	// client looks at it. It reports whether a file changed.
+	Fresh(folder int64) bool
+	// Fetched notes that a client has read a version of a file.
+	Fetched(id int64, client string)
+	// Stored tells the editor about a version from a client.
+	Stored(id int64, client string)
+}
+
+type noEditing struct{}
+
+func (noEditing) Fresh(int64) bool      { return false }
+func (noEditing) Fetched(int64, string) {}
+func (noEditing) Stored(int64, string)  {}
+
+// Load reads a whole file of up to limit bytes.
+func (e *Engine) Load(ctx context.Context, n *store.Node, limit int64) ([]byte, error) {
+	r, err := e.Open(ctx, n)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	return io.ReadAll(io.LimitReader(r, limit))
 }
 
 func hashFile(path string) (sha, md string, err error) {
@@ -200,12 +238,7 @@ func hashFile(path string) (sha, md string, err error) {
 }
 
 // MimeOf guesses a content type from the file name.
-func MimeOf(name string) string {
-	if t := mime.TypeByExtension(strings.ToLower(filepath.Ext(name))); t != "" {
-		return t
-	}
-	return "application/octet-stream"
-}
+func MimeOf(name string) string { return store.MimeOf(name) }
 
 // Wake makes the upload worker look for work now.
 func (e *Engine) Wake() {
