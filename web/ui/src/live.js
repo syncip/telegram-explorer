@@ -43,13 +43,25 @@ export function startLive() {
   open()
 }
 
-export function stopLive() {
-  wanted = false
+function close() {
   clearTimeout(retry)
   source?.close()
   source = null
   lastEvent = 0
 }
+
+export function stopLive() {
+  wanted = false
+  close()
+}
+
+// A page the browser keeps for the back button would hold its stream open. Over
+// HTTP/1.1 a few of those use up all connections to the server and every
+// request of the next page waits.
+addEventListener('pagehide', close)
+addEventListener('pageshow', (e) => {
+  if (e.persisted) open()
+})
 
 // live reports whether events arrived recently; the server pings every 20 s.
 export const live = () => Date.now() - lastEvent < 30000
