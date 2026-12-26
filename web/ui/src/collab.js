@@ -116,7 +116,7 @@ function difference(a, b) {
 /**
  * Joins the live session of a file. make(doc, extensions) builds the editor
  * state; the session adds its own extensions and drives the view returned by
- * attach(). onstatus gets {online, pending, savedAt, problem, gone, peers, node}.
+ * attach(). onstatus gets {online, pending, savedAt, problem, gone, notice, noticeAt, peers, node}.
  */
 export async function joinLive(nodeId, { name, onstatus, onconflict }) {
   const clientID = crypto.randomUUID?.() ?? Math.random().toString(36).slice(2) + Date.now().toString(36)
@@ -194,7 +194,7 @@ export async function joinLive(nodeId, { name, onstatus, onconflict }) {
       return { ...p, anchor, head }
     })
     view.dispatch({ effects: setPeers.of(peers) })
-    report({ serverPending: st.pending, savedAt: st.savedAt, problem: st.problem, gone: st.gone, peers: st.peers, node: st.node })
+    report({ serverPending: st.pending, savedAt: st.savedAt, problem: st.problem, gone: st.gone, notice: st.notice, noticeAt: st.noticeAt, peers: st.peers, node: st.node })
   }
 
   async function push() {
@@ -370,6 +370,11 @@ export async function joinLive(nodeId, { name, onstatus, onconflict }) {
       closed = true
       clearTimeout(presenceTimer)
       call(`/${id}/leave`, { method: 'POST', body: { epoch, clientID }, keepalive: true }).catch(() => {})
+    },
+    // Stores the text of a deleted file as a new one in the same place.
+    async recreate() {
+      await call(`/${id}/recreate`, { method: 'POST', body: { epoch } })
+      push()
     },
     // Replaces the shared text with this client's version (after a conflict).
     replaceWith(text) {

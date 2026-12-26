@@ -1,4 +1,5 @@
 :root {
+  --mono: Consolas, 'Cascadia Mono', 'Roboto Mono', ui-monospace, monospace;
   --control: 38px;
   --radius-s: 6px;
   --radius: 9px;

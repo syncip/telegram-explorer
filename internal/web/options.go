@@ -129,12 +129,13 @@ func (s *Server) restoreVersion(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if s.liveOpen(n.ID) {
-		return httpError{http.StatusConflict, "Die Datei ist gerade im Editor geöffnet. Bitte dort zuerst schließen."}
-	}
+	// What is typed in an open editor becomes a version too, then the editors
+	// show the restored text.
+	n = s.liveSettle(r.Context(), n)
 	if err := s.Engine.Store.SwapVersion(n.ID, old); err != nil {
 		return err
 	}
+	s.Stored(old, "")
 	s.Engine.Store.Log(store.LevelInfo, store.KindUpload, "„%s“: ältere Version wiederhergestellt", n.Name)
 	fresh, err := s.Engine.Store.Get(old)
 	if err != nil {

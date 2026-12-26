@@ -234,7 +234,7 @@ func unpack(r io.Reader, dir string) (*Manifest, error) {
 			continue
 		}
 		name := path.Clean(hdr.Name)
-		if hdr.Typeflag != tar.TypeReg || path.IsAbs(name) || name == "." || strings.HasPrefix(name, "../") || name == ".." || skippedOnRestore(name) {
+		if hdr.Typeflag != tar.TypeReg || !filepath.IsLocal(filepath.FromSlash(name)) || path.IsAbs(name) || name == "." || strings.HasPrefix(name, "../") || name == ".." || skippedOnRestore(name) {
 			return nil, fmt.Errorf("unerwarteter Eintrag im Backup: %q", hdr.Name)
 		}
 		target := filepath.Join(dir, filepath.FromSlash(name))

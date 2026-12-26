@@ -57,9 +57,18 @@
 
   // The browser saves the stream itself; with a move the server shuts down
   // once the download is complete.
-  function fullBackup() {
+  async function fullBackup() {
     if (moveAway && !confirm('Nach dem Download wird dieser Server angehalten und bleibt danach gesperrt, damit nicht zwei Server dasselbe Telegram-Konto benutzen. Weiter?')) return
-    location.href = '/api/backup/full' + (moveAway ? '?move=1' : '')
+    let query = ''
+    if (moveAway) {
+      try {
+        query = '?move=' + (await api('/backup/move', { method: 'POST' })).ticket
+      } catch (err) {
+        error = err.message
+        return
+      }
+    }
+    location.href = '/api/backup/full' + query
     message = moveAway
       ? 'Der Download läuft. Danach hält der Server an. Starte nun den neuen Server und spiele die Datei dort bei der Einrichtung ein.'
       : 'Der Download läuft. Bewahre die Datei sicher auf.'

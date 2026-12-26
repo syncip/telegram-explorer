@@ -34,6 +34,27 @@ export async function api(path, { method = 'GET', body, headers, raw } = {}) {
 
 export const post = (path, body = {}) => api(path, { method: 'POST', body })
 
+// Uploads a small file, for example a picture dropped into a note. A name that
+// is taken gets a number. Returns the stored file.
+export async function uploadSmall(parentId, file, name = file.name) {
+  const dot = name.lastIndexOf('.')
+  const [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, '']
+  let up
+  for (let i = 1; !up; i++) {
+    try {
+      up = await post('/uploads', { parentId, name: i === 1 ? name : `${stem} (${i})${ext}`, size: file.size, mtime: Math.floor(Date.now() / 1000) })
+    } catch (err) {
+      if (err.status !== 409 || i > 50) throw err
+    }
+  }
+  const chunk = 8 << 20
+  for (let offset = 0; ; offset += chunk) {
+    const res = await api(`/uploads/${up.id}`, { method: 'PATCH', raw: true, body: file.slice(offset, offset + chunk), headers: { 'X-Upload-Offset': String(offset) } })
+    if (res.node) return res.node
+    if (offset + chunk >= file.size) throw new Error('Upload unvollständig')
+  }
+}
+
 // The clipboard API only exists on HTTPS and localhost, plain HTTP needs the old way.
 export async function copyText(text) {
   if (navigator.clipboard) return navigator.clipboard.writeText(text)
@@ -101,11 +122,11 @@ export function typeLabel(node) {
 }
 
 // Files the text editor opens: plain text, notes, data and code.
-const EDITABLE = /\.(txt|text|md|markdown|csv|tsv|log|json|ya?ml|toml|ini|cfg|conf|env|properties|xml|html?|css|scss|js|mjs|cjs|ts|go|py|sh|bash|ps1|bat|cmd|sql|c|cpp|h|hpp|cs|java|kt|rs|php|rb|lua|srt|vtt|gitignore|dockerignore)$/i
+const EDITABLE = /\.(txt|text|md|markdown|mdx|rst|adoc|org|tex|bib|csv|tsv|log|json|jsonc|json5|jsonl|ya?ml|toml|ini|cfg|conf|env|properties|xml|xsd|xsl|html?|css|scss|sass|less|js|mjs|cjs|jsx|ts|tsx|vue|svelte|astro|go|mod|py|sh|bash|zsh|fish|ps1|psm1|bat|cmd|sql|c|cc|cpp|cxx|h|hpp|cs|java|kt|kts|gradle|groovy|swift|dart|rs|php|rb|pl|lua|r|jl|ex|exs|hs|scala|clj|proto|graphql|tf|nginx|service|diff|patch|srt|vtt|ics|vcf|canvas|base|gitignore|gitattributes|gitmodules|dockerignore|editorconfig|npmrc)$/i
 export const EDIT_LIMIT = 5 << 20
 
 export function editable(node) {
-  return !node.isDir && (EDITABLE.test(node.name) || /^\.env(\.|$)|^dockerfile$|^makefile$|^readme$/i.test(node.name))
+  return !node.isDir && (EDITABLE.test(node.name) || /^\.env(\.|$)|^(dockerfile|makefile|cmakelists\.txt|caddyfile|readme|license|changelog)$/i.test(node.name))
 }
 
 // Names sort as people expect: umlauts next to their vowel, "Teil 2" before "Teil 10".

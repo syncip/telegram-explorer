@@ -1,13 +1,16 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf16"
@@ -26,6 +29,9 @@ import (
 // and stores a new version of the file once nobody typed for a while, when the
 // last editor leaves or when the server shuts down. Drafts left over from a
 // crash are stored as soon as the vault opens again.
+//
+// SFTP, WebDAV and uploads replace files without asking. A session notices
+// that and merges the new version into its text, see livesync.go.
 
 var (
 	liveDraftDelay  = 2 * time.Second
@@ -33,6 +39,9 @@ var (
 	liveSaveMax     = 5 * time.Minute
 	livePeerTimeout = 45 * time.Second
 	livePollWait    = 25 * time.Second
+	liveGoneWait    = 10 * time.Second
+	liveFreshGap    = 5 * time.Second
+	liveLinger      = 2 * time.Minute
 	liveTick        = time.Second
 )
 
@@ -62,24 +71,52 @@ type liveDoc struct {
 	peers   map[string]*livePeer
 	rev     int           // counts changes of peers and save state
 	wake    chan struct{} // closed and replaced whenever something changed
-	saved   int           // version last stored as a file
+	saved   int           // version last stored as a file, -1 after a merge
 	drafted int           // version last written as a draft
 	first   time.Time     // first change not stored as a file yet
 	last    time.Time     // latest change
 	savedAt int64
 	problem string // why the file cannot be stored, shown to the editors
 	gone    bool
+	missing time.Time // since when the file is not there
+	left    time.Time // since when nobody edits and everything is stored
+	refused int64     // a version that is no text
+	retry   time.Time // when to try again to read a version
+
+	history []liveVersion    // stored versions, the latest last
+	seen    map[string]int64 // latest version each sync client knows
+	freshed time.Time        // last time a listing stored the text
+	notice  string           // what came in from outside, shown to the editors
+	noticed int64            // when
 }
 
 type liveHub struct {
 	mu    sync.Mutex
 	docs  map[int64]*liveDoc // by every version id the session went through
+	from  map[int64]string   // which sync client stored a version
 	once  sync.Once
 	stop  chan struct{}
 	ended chan struct{} // closed once the loop has returned
 }
 
 func (d *liveDoc) version() int { return len(d.updates) }
+
+// add appends a change that is already part of the text.
+func (d *liveDoc) add(client string, raw json.RawMessage, cs changeSet) {
+	d.updates = append(d.updates, liveUpdate{ClientID: client, Changes: raw})
+	d.changes = append(d.changes, cs)
+	for _, p := range d.peers {
+		p.Anchor, p.Head = cs.mapPos(p.Anchor), cs.mapPos(p.Head)
+	}
+}
+
+// touch starts the clock for storing the text.
+func (d *liveDoc) touch() {
+	d.last = time.Now()
+	if d.first.IsZero() {
+		d.first = d.last
+	}
+}
 
 func (d *liveDoc) notify() {
 	close(d.wake)
@@ -88,7 +125,10 @@ func (d *liveDoc) notify() {
 
 func (s *Server) liveInit() {
 	s.live.once.Do(func() {
+		s.live.mu.Lock()
 		s.live.docs = map[int64]*liveDoc{}
+		s.live.from = map[int64]string{}
+		s.live.mu.Unlock()
 		s.live.stop = make(chan struct{})
 		s.live.ended = make(chan struct{})
 		go s.liveLoop()
@@ -127,8 +167,17 @@ func (s *Server) liveJoin(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 
+	// A version that came in over SFTP belongs to the session that is open.
+	s.liveSyncAll(r.Context())
 	s.live.mu.Lock()
 	d := s.live.docs[id]
+	if d != nil && d.node.ID != id {
+		if n, err := s.Engine.Store.Get(id); err == nil && s.Engine.Store.Alive(n) {
+			// An old version that was restored as a file of its own.
+			delete(s.live.docs, id)
+			d = nil
+		}
+	}
 	s.live.mu.Unlock()
 	if d == nil {
 		// Reading may download from Telegram, so it happens without the lock.
@@ -151,12 +200,7 @@ func (s *Server) liveJoin(w http.ResponseWriter, r *http.Request) error {
 		if n.Size > maxEdit {
 			return httpError{http.StatusRequestEntityTooLarge, "Die Datei ist zu groß für den Editor (höchstens 10 MB)."}
 		}
-		reader, err := s.Engine.Open(r.Context(), n)
-		if err != nil {
-			return err
-		}
-		data, err := io.ReadAll(io.LimitReader(reader, maxEdit+1))
-		reader.Close()
+		data, err := s.Engine.Load(r.Context(), n, maxEdit+1)
 		if err != nil {
 			return err
 		}
@@ -165,7 +209,8 @@ func (s *Server) liveJoin(w http.ResponseWriter, r *http.Request) error {
 			return err
 		}
 		fresh := &liveDoc{epoch: auth.Token(12), node: n, text: text, bom: bom, crlf: crlf,
-			peers: map[string]*livePeer{}, wake: make(chan struct{}), savedAt: n.MTime}
+			peers: map[string]*livePeer{}, wake: make(chan struct{}), savedAt: n.MTime,
+			seen: map[string]int64{}, history: []liveVersion{{n.ID, text}}}
 		s.live.mu.Lock()
 		if d = s.live.docs[id]; d == nil {
 			d = fresh
@@ -183,6 +228,7 @@ func (s *Server) liveJoin(w http.ResponseWriter, r *http.Request) error {
 	if len(name) > 40 {
 		name = name[:40]
 	}
+	d.left = time.Time{}
 	d.peers[in.ClientID] = &livePeer{ID: in.ClientID, Name: name, seen: time.Now()}
 	d.rev++
 	d.notify()
@@ -195,12 +241,13 @@ func (s *Server) liveJoin(w http.ResponseWriter, r *http.Request) error {
 	})
 }
 
-// state is what a pull reports besides the changes.
+// state is what a pull reports besides the changes. The answer is written after
+// the lock is released, so it holds copies of what goes on changing.
 func (d *liveDoc) state(self string) map[string]any {
-	peers := []*livePeer{}
+	peers := []livePeer{}
 	for _, p := range d.peers {
 		if p.ID != self {
-			peers = append(peers, p)
+			peers = append(peers, *p)
 		}
 	}
 	return map[string]any{
@@ -211,6 +258,7 @@ func (d *liveDoc) state(self string) map[string]any {
 		"problem": d.problem,
 		"gone":    d.gone,
 		"node":    d.node,
+		"notice":  d.notice, "noticeAt": d.noticed,
 	}
 }
 
@@ -261,17 +309,9 @@ func (s *Server) livePush(w http.ResponseWriter, r *http.Request) error {
 	}
 	d.text = text
 	for i, raw := range in.Updates {
-		d.updates = append(d.updates, liveUpdate{ClientID: in.ClientID, Changes: raw})
-		d.changes = append(d.changes, parsed[i])
-		for _, p := range d.peers {
-			p.Anchor, p.Head = parsed[i].mapPos(p.Anchor), parsed[i].mapPos(p.Head)
-		}
+		d.add(in.ClientID, raw, parsed[i])
 	}
-	now := time.Now()
-	if d.first.IsZero() {
-		d.first = now
-	}
-	d.last = now
+	d.touch()
 	d.notify()
 	return writeJSON(w, map[string]any{"ok": true, "version": d.version()})
 }
@@ -310,7 +350,7 @@ func (s *Server) livePull(w http.ResponseWriter, r *http.Request) error {
 		}
 		p.seen = time.Now()
 		if version < d.version() || rev != d.rev {
-			out := map[string]any{"updates": d.updates[version:], "version": d.version(), "state": d.state(self)}
+			out := map[string]any{"updates": append([]liveUpdate{}, d.updates[version:]...), "version": d.version(), "state": d.state(self)}
 			s.live.mu.Unlock()
 			return writeJSON(w, out)
 		}
@@ -384,8 +424,10 @@ func (s *Server) liveLeave(w http.ResponseWriter, r *http.Request) error {
 	d.rev++
 	d.notify()
 	if len(d.peers) == 0 {
+		// Without success, for example because a new version just came in over
+		// SFTP, the loop goes on with it.
 		s.liveSave(d)
-		s.liveDrop(d)
+		s.liveRest(d)
 	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
@@ -402,6 +444,7 @@ func (s *Server) liveLoop() {
 			return
 		case <-t.C:
 		}
+		s.liveSyncAll(context.Background())
 		s.live.mu.Lock()
 		now := time.Now()
 		for _, d := range s.liveDocs() {
@@ -419,9 +462,7 @@ func (s *Server) liveLoop() {
 			case dirty && d.drafted != d.version() && now.Sub(d.last) >= liveDraftDelay:
 				s.liveDraft(d)
 			}
-			if len(d.peers) == 0 && (d.saved == d.version() || d.gone) {
-				s.liveDrop(d)
-			}
+			s.liveRest(d)
 		}
 		s.live.mu.Unlock()
 	}
@@ -440,11 +481,22 @@ func (s *Server) liveDocs() []*liveDoc {
 	return out
 }
 
-// liveOpen reports whether somebody edits this file right now.
-func (s *Server) liveOpen(id int64) bool {
-	s.live.mu.Lock()
-	defer s.live.mu.Unlock()
-	return s.live.docs[id] != nil
+// liveRest ends a session nobody uses. It stays in memory for a moment: a sync
+// client may have read the file before the last change and upload its version
+// only now, and that still has to be merged.
+func (s *Server) liveRest(d *liveDoc) {
+	switch {
+	case len(d.peers) > 0 || d.saved != d.version() && !d.gone:
+		return
+	case d.gone || !d.left.IsZero() && time.Since(d.left) > liveLinger:
+		s.liveDrop(d)
+	case d.left.IsZero():
+		os.Remove(s.draftPath(d))
+		// Editors that come back start over.
+		d.left, d.epoch = time.Now(), auth.Token(12)
+		d.updates, d.changes, d.saved, d.drafted = nil, nil, 0, 0
+		d.notify()
+	}
 }
 
 func (s *Server) liveDrop(d *liveDoc) {
@@ -489,33 +541,23 @@ func (s *Server) liveDraft(d *liveDoc) {
 	}
 }
 
-// liveSave stores the text as a new version of the file; the caller holds the lock.
+// liveSave stores the text as a new version of the file; the caller holds the
+// lock. A version from elsewhere is never overwritten: it has to be merged by
+// liveSync first, until then the text stays unsaved.
 func (s *Server) liveSave(d *liveDoc) {
 	if d.gone || d.saved == d.version() {
 		return
 	}
-	n, err := s.Engine.Store.Get(d.node.ID)
-	if err == nil && n.TrashedAt != 0 {
-		// Deleted while open, unless another file took its place.
-		if cur, cerr := s.Engine.Store.Child(n.ParentID, n.Name); cerr != nil || cur.IsDir {
-			err = errors.New("deleted")
-		}
-	}
-	if err == nil {
-		if parent, perr := s.Engine.Store.Get(n.ParentID); perr != nil || !s.Engine.Store.Alive(parent) {
-			err = errors.New("deleted")
-		}
-	}
-	if err != nil {
-		// Nothing to store it in: the draft keeps the text, the editors are told.
+	n := s.liveCurrent(d)
+	if n == nil || n.ID != d.node.ID {
 		s.liveDraft(d)
-		d.gone = true
-		d.problem = "Die Datei wurde gelöscht. Deine Änderungen sind nicht gespeichert, kopiere sie bei Bedarf."
-		d.rev++
-		d.notify()
 		return
 	}
 	node, err := s.storeText(n, fileOf(d.text, d.bom, d.crlf))
+	if errors.Is(err, store.ErrChanged) || errors.Is(err, store.ErrFolderGone) {
+		s.liveDraft(d)
+		return
+	}
 	if err != nil {
 		s.liveDraft(d)
 		problem := "Speichern fehlgeschlagen: " + err.Error()
@@ -527,8 +569,7 @@ func (s *Server) liveSave(d *liveDoc) {
 		return
 	}
 	s.Engine.Store.Log(store.LevelInfo, store.KindUpload, "„%s“ im Live-Editor gespeichert (%d Bytes)", node.Name, node.Size)
-	s.live.docs[node.ID] = d
-	d.node = node
+	s.liveStored(d, node, d.text)
 	d.saved = d.version()
 	d.first = time.Time{}
 	d.savedAt = time.Now().Unix()
@@ -541,13 +582,27 @@ func (s *Server) liveSave(d *liveDoc) {
 // FlushLive stores every open document, for a shutdown.
 func (s *Server) FlushLive() {
 	s.liveInit()
-	s.live.mu.Lock()
-	defer s.live.mu.Unlock()
 	if s.Engine.Vault() == nil {
 		return
 	}
-	for _, d := range s.liveDocs() {
-		s.liveSave(d)
+	// A client may store another version in between; then merge again.
+	for range 3 {
+		s.liveSyncAll(context.Background())
+		s.live.mu.Lock()
+		open := 0
+		for _, d := range s.liveDocs() {
+			if s.liveSave(d); d.saved != d.version() && !d.gone {
+				if s.liveCurrent(d) == nil {
+					s.liveGone(d)
+					continue
+				}
+				open++
+			}
+		}
+		s.live.mu.Unlock()
+		if open == 0 {
+			return
+		}
 	}
 }
 
@@ -569,22 +624,49 @@ func (s *Server) liveRecover() {
 			s.Engine.Store.Log(store.LevelError, store.KindSystem, "Entwurf %s ist nicht lesbar", filepath.Base(p))
 			continue
 		}
-		n, err := s.Engine.Store.Get(dr.Node)
-		if err != nil || n.IsDir {
-			// The file is gone for good; the draft goes next to where it was.
-			n = &store.Node{ParentID: dr.Parent, Name: dr.Name}
-			if parent, err := s.Engine.Store.Get(n.ParentID); err != nil || !s.Engine.Store.Alive(parent) {
-				n.ParentID = store.RootID
-			}
-			n.Encrypted, _ = s.Engine.Store.EncryptByDefault(n.ParentID)
-		} else if parent, err := s.Engine.Store.Get(n.ParentID); err != nil || !s.Engine.Store.Alive(parent) {
-			n.ParentID = store.RootID
-		}
-		if _, err := s.storeText(n, dr.Content); err != nil {
+		name, err := s.recoverDraft(&dr)
+		if err != nil {
 			s.Engine.Store.Log(store.LevelError, store.KindSystem, "Entwurf von „%s“ nicht wiederhergestellt: %v", dr.Name, err)
 			continue
 		}
-		s.Engine.Store.Log(store.LevelWarn, store.KindUpload, "„%s“ aus einem Entwurf des Live-Editors wiederhergestellt", n.Name)
+		s.Engine.Store.Log(store.LevelWarn, store.KindUpload, "„%s“ aus einem Entwurf des Live-Editors wiederhergestellt", name)
 		os.Remove(p)
 	}
+}
+
+// recoverDraft stores a draft as the new version of the file it was made on. If
+// the file has changed since, for example over SFTP, the draft becomes a file
+// next to it, so neither version is lost.
+func (s *Server) recoverDraft(dr *draft) (string, error) {
+	st := s.Engine.Store
+	n, err := st.Get(dr.Node)
+	if err != nil || n.IsDir {
+		// The file is gone for good; the draft goes next to where it was.
+		n = &store.Node{ParentID: dr.Parent, Name: dr.Name}
+	}
+	if parent, err := st.Get(n.ParentID); err != nil || !parent.IsDir || !st.Alive(parent) {
+		n = &store.Node{ParentID: store.RootID, Name: n.Name}
+	}
+	if n.ID == 0 {
+		n.Encrypted, _ = st.EncryptByDefault(n.ParentID)
+	}
+	if n.ID != 0 && n.TrashedAt == 0 {
+		_, err := s.storeText(n, dr.Content)
+		return n.Name, err
+	}
+	ext := filepath.Ext(n.Name)
+	stem := strings.TrimSuffix(n.Name, ext)
+	for i := 0; i < 100; i++ {
+		fresh := *n
+		fresh.ID, fresh.TrashedAt = 0, 0
+		if i == 1 {
+			fresh.Name = stem + " (Entwurf)" + ext
+		} else if i > 1 {
+			fresh.Name = fmt.Sprintf("%s (Entwurf %d)%s", stem, i, ext)
+		}
+		if _, err = s.storeText(&fresh, dr.Content); !errors.Is(err, store.ErrChanged) {
+			return fresh.Name, err
+		}
+	}
+	return "", err
 }

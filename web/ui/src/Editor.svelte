@@ -1,8 +1,10 @@
 <script>
   import { untrack } from 'svelte'
-  import { formatSize } from './api.js'
+  import { formatSize, uploadSmall } from './api.js'
   import { isApp } from './native.js'
   import Dialog from './Dialog.svelte'
+  import EditorHistory from './EditorHistory.svelte'
+  import EditorTools from './EditorTools.svelte'
   import Icon from './Icon.svelte'
 
   // Everyone who opens the file edits the same text live; the server stores it.
@@ -12,30 +14,59 @@
   const OPEN_LIMIT = 5 << 20
   const fontRaw = Number(new URLSearchParams(location.search).get('font')) || 0
   const fontParam = fontRaw ? Math.min(32, Math.max(10, fontRaw)) : 0
-  const WRAP_KEY = 'telex-editor-wrap'
+  const OPTIONS_KEY = 'telex-editor'
+  // The Android app's editor window has no file dialog.
+  const canAttach = !window.TelexEditor
 
   let node = $state(opened)
   let dialog = $state()
   let host = $state()
   let editor = null
+  let editorReady = $state(false)
   let live = null
   let lib = null
   let error = $state('')
   let loading = $state(true)
   let status = $state({ online: true })
   let ask = $state(null) // 'close' or { conflict: text }
-  let preview = $state(false)
   let previewHtml = $state('')
-  let wrap = $state(readWrap())
+  let options = $state(readOptions())
+  let info = $state({ line: 1, column: 1, selected: 0, undo: false, redo: false })
+  let words = $state({ words: 0, chars: 0 })
+  let headings = $state([])
+  let uploading = $state(0)
+  let versionText = $state('')
+  let menu = $state(false)
 
-  const isMarkdown = $derived(/\.(md|markdown)$/i.test(node.name))
+  const isMarkdown = $derived(/\.(md|markdown|mdx)$/i.test(node.name))
+  const mode = $derived(isMarkdown ? options.mode : 'source')
+  const preview = $derived(mode === 'split' || mode === 'read')
+  const outline = $derived(isMarkdown && options.outline && headings.length > 0)
 
-  function readWrap() {
+  const modes = [
+    ['live', 'Live', 'Formatierung direkt beim Schreiben'],
+    ['source', 'Quelltext', 'Markdown im Rohtext'],
+    ['split', 'Geteilt', 'Quelltext und Vorschau nebeneinander'],
+    ['read', 'Lesen', 'Nur die fertige Ansicht'],
+  ]
+
+  function readOptions() {
+    const defaults = { mode: 'live', wrap: true, spell: true, outline: false, font: 14 }
     try {
-      return localStorage.getItem(WRAP_KEY) !== '0'
+      const saved = JSON.parse(localStorage.getItem(OPTIONS_KEY) ?? '{}')
+      return { ...defaults, ...saved, mode: modes.some(([m]) => m === saved.mode) ? saved.mode : 'live' }
     } catch {
-      return true
+      return defaults
     }
+  }
+
+  function setOption(patch) {
+    Object.assign(options, patch)
+    editor?.set({ live: mode === 'live', wrap: options.wrap, spell: options.spell })
+    if (preview) renderPreview()
+    try {
+      localStorage.setItem(OPTIONS_KEY, JSON.stringify(options))
+    } catch {}
   }
 
   // How this device shows up at the others' cursors.
@@ -68,6 +99,7 @@
       removeEventListener('beforeunload', leave)
       removeEventListener('pagehide', gone)
       removeEventListener('pageshow', back)
+      clearTimeout(countTimer)
       live?.leave()
       editor?.destroy()
     }
@@ -97,18 +129,94 @@
         name: node.name,
         folder: node.parentId,
         onlink: openLink,
-        wrap,
+        options: { live: mode === 'live', wrap: options.wrap, spell: options.spell },
         onchange: () => {
-          if (preview) renderPreview()
+          clearTimeout(countTimer)
+          countTimer = setTimeout(count, 250)
         },
+        onstate: () => (info = editor?.info() ?? info),
         onsave: () => live.flush(),
+        onfiles: insertFiles,
       })
-      if (preview) renderPreview()
+      editorReady = true
+      info = editor.info()
+      count()
       editor.focus()
     } catch (err) {
       error = err.status === 423 ? 'Der Tresor ist gesperrt. Entsperre ihn und öffne die Datei dann noch einmal.' : err.message
     }
     loading = false
+  }
+
+  // Counting, the outline and the preview wait for a pause in the typing.
+  let countTimer = 0
+  function count() {
+    const text = editor.text()
+    words = { words: text.match(/[\p{L}\p{N}]+(?:[-'’][\p{L}\p{N}]+)*/gu)?.length ?? 0, chars: text.length }
+    if (isMarkdown) headings = lib.headingsOf(editor.view.state.doc)
+    if (preview) renderPreview()
+  }
+
+  // Pictures and files go into the note's folder, the note gets a link to them.
+  async function insertFiles(files, pos) {
+    if (pos !== undefined) editor.view.dispatch({ selection: { anchor: pos } })
+    for (const file of files) {
+      uploading++
+      error = ''
+      try {
+        const picture = file.type.startsWith('image/')
+        const pasted = picture && /^image\.\w+$/.test(file.name)
+        const stamp = new Date().toLocaleString('sv-SE').replaceAll(':', '.')
+        const stored = await uploadSmall(node.parentId, file, pasted ? `Bild ${stamp}.${file.name.split('.').pop()}` : file.name.replace(/[\[\]|#^]/g, '_'))
+        lib.forgetNotes()
+        if (!editor) return
+        const { view } = editor
+        const { from, to } = view.state.selection.main
+        const insert = `${picture ? '!' : ''}[[${stored.name}]]\n`
+        view.dispatch({ changes: { from, to, insert }, selection: { anchor: from + insert.length }, scrollIntoView: true, userEvent: 'input.paste' })
+        onsaved?.(node)
+      } catch (err) {
+        error = `„${file.name}“ wurde nicht eingefügt: ${err.message}`
+      } finally {
+        uploading--
+      }
+    }
+  }
+
+  async function recreate() {
+    try {
+      await live.recreate()
+      error = ''
+    } catch (err) {
+      error = err.message
+    }
+  }
+
+  async function showVersions() {
+    menu = false
+    await live.flush()
+    versionText = editor.text()
+    ask = 'versions'
+  }
+
+  // A note about changes from outside disappears by itself.
+  let notice = $state('')
+  let noticeSeen = 0
+  $effect(() => {
+    const { notice: text, noticeAt } = status
+    if (!text || noticeAt === noticeSeen) return
+    const first = noticeSeen === 0 && Date.now() / 1000 - noticeAt > 30
+    noticeSeen = noticeAt
+    if (first) return
+    notice = text
+    const timer = setTimeout(() => (notice = ''), 12000)
+    return () => clearTimeout(timer)
+  })
+
+  function goTo(h) {
+    if (mode === 'read') article?.querySelectorAll('h1, h2, h3, h4, h5, h6')[headings.indexOf(h)]?.scrollIntoView()
+    else editor.goTo(h.line)
+    if (matchMedia('(max-width: 700px)').matches) setOption({ outline: false })
   }
 
   function renderPreview() {
@@ -170,7 +278,7 @@
     const link = e.target.closest('a.wikilink')
     if (link) {
       e.preventDefault()
-      openLink(link.dataset.note)
+      if (link.dataset.note) openLink(link.dataset.note)
     }
   }
 
@@ -191,19 +299,6 @@
     if (e.target === dialog && dialog?.isConnected) dialog.showModal()
   }
 
-  function toggleWrap() {
-    wrap = !wrap
-    editor?.setWrap(wrap)
-    try {
-      localStorage.setItem(WRAP_KEY, wrap ? '1' : '0')
-    } catch {}
-  }
-
-  function togglePreview() {
-    preview = !preview
-    if (preview) renderPreview()
-  }
-
   const time = (unix) => new Date(unix * 1000).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' })
 
   const statusText = $derived(
@@ -217,8 +312,14 @@
             ? `Gespeichert ${time(status.savedAt)}`
             : formatSize(node.size),
   )
+  const langName = $derived((editorReady && lib.languageOf(node.name)?.name) || 'Text')
   const peers = $derived(status.peers ?? [])
 </script>
+
+<svelte:window
+  onclick={(e) => { if (menu && !e.target.closest?.('.more')) menu = false }}
+  onkeydown={(e) => { if (menu && e.key === 'Escape') { menu = false; e.preventDefault() } }}
+/>
 
 {#snippet body()}
   <header>
@@ -233,17 +334,60 @@
       </span>
     {/if}
     {#if isMarkdown}
-      <button class="tool" class:on={preview} aria-pressed={preview} onclick={togglePreview} title="Markdown-Vorschau">
-        <Icon name="eye" /><span>Vorschau</span>
-      </button>
+      <select class="mode" aria-label="Ansicht" title={modes.find(([m]) => m === mode)?.[2]} value={mode} onchange={(e) => setOption({ mode: e.target.value })}>
+        {#each modes as [value, label]}<option {value}>{label}</option>{/each}
+      </select>
     {/if}
-    <button class="tool" class:on={wrap} aria-pressed={wrap} onclick={toggleWrap} title="Lange Zeilen umbrechen">
-      <Icon name="wrap" /><span>Umbruch</span>
-    </button>
+    <span class="wide-only">
+      <button class="icon" aria-label="Rückgängig" title="Rückgängig" disabled={!info.undo} onmousedown={(e) => e.preventDefault()} onclick={() => editor.undo()}><Icon name="undo" /></button>
+      <button class="icon" aria-label="Wiederholen" title="Wiederholen" disabled={!info.redo} onmousedown={(e) => e.preventDefault()} onclick={() => editor.redo()}><Icon name="redo" /></button>
+    </span>
+    <button class="icon" aria-label="Suchen und ersetzen" title="Suchen und ersetzen (Strg+F)" disabled={loading || !editorReady || mode === 'read'} onclick={() => editor.search()}><Icon name="search" /></button>
+    <div class="more">
+      <button class="icon" aria-label="Weitere Funktionen" aria-haspopup="menu" aria-expanded={menu} title="Weitere Funktionen" disabled={!editorReady} onclick={() => (menu = !menu)}><Icon name="dots" /></button>
+      {#if menu}
+        <div class="menu" role="menu">
+          <button class="narrow-only" role="menuitem" disabled={!info.undo} onclick={() => editor.undo()}><Icon name="undo" />Rückgängig</button>
+          <button class="narrow-only" role="menuitem" disabled={!info.redo} onclick={() => editor.redo()}><Icon name="redo" />Wiederholen</button>
+          {#if isMarkdown}
+            <button role="menuitemcheckbox" aria-checked={options.outline} onclick={() => { menu = false; setOption({ outline: !options.outline }) }}><Icon name="outline" />Gliederung{#if options.outline}<Icon name="check" size={16} />{/if}</button>
+          {/if}
+          <button role="menuitemcheckbox" aria-checked={options.wrap} disabled={mode === 'live'} onclick={() => setOption({ wrap: !options.wrap })}><Icon name="wrap" />Zeilen umbrechen{#if options.wrap || mode === 'live'}<Icon name="check" size={16} />{/if}</button>
+          <button role="menuitemcheckbox" aria-checked={options.spell} onclick={() => setOption({ spell: !options.spell })}><Icon name="note" />Rechtschreibprüfung{#if options.spell}<Icon name="check" size={16} />{/if}</button>
+          {#if !fontParam}
+            <div class="font">Schriftgröße
+              <button aria-label="Kleiner" disabled={options.font <= 11} onclick={() => setOption({ font: options.font - 1 })}>−</button>
+              <output>{options.font}</output>
+              <button aria-label="Größer" disabled={options.font >= 26} onclick={() => setOption({ font: options.font + 1 })}>+</button>
+            </div>
+          {/if}
+          <hr />
+          <button role="menuitem" onclick={showVersions}><Icon name="history" />Ältere Versionen</button>
+          <a role="menuitem" href={`/api/nodes/${node.id}/content`} download={node.name} onclick={() => (menu = false)}><Icon name="download" />Herunterladen</a>
+        </div>
+      {/if}
+    </div>
   </header>
-  {#if error || status.problem}<p class="err" role="alert">{error || status.problem}</p>{/if}
-  <div class="panes" class:split={preview}>
-    <div class="code" bind:this={host} class:hidden={loading}></div>
+  {#if error || status.problem}<p class="err" role="alert">
+      <span>{error || status.problem}</span>
+      {#if status.gone && !error}<button class="secondary" onclick={recreate}>Datei neu anlegen</button>{/if}
+    </p>{/if}
+  {#if notice}<p class="notice" role="status">
+      <span>{notice}</span>
+      <button class="icon" aria-label="Hinweis schließen" onclick={() => (notice = '')}><Icon name="close" size={14} /></button>
+    </p>{/if}
+  {#if isMarkdown && editorReady && mode !== 'read'}
+    <EditorTools run={(command) => editor.run(command)} onimage={(files) => insertFiles(files)} {canAttach} />
+  {/if}
+  <div class="panes" class:split={mode === 'split'} style:--editor-font={fontParam ? null : `${options.font}px`}>
+    {#if outline}
+      <nav aria-label="Gliederung">
+        {#each headings as h}
+          <button style:padding-left={`${(h.level - 1) * 12 + 10}px`} title={h.text} onclick={() => goTo(h)}>{h.text}</button>
+        {/each}
+      </nav>
+    {/if}
+    <div class="code" bind:this={host} class:hidden={loading || mode === 'read'}></div>
     {#if loading}<p class="hint">Wird geladen …</p>{/if}
     {#if preview}
       <!-- markdown-it runs with html: false, so this holds no markup from the file. -->
@@ -251,6 +395,16 @@
       <article class="md" bind:this={article} onclick={previewClick}>{@html previewHtml}</article>
     {/if}
   </div>
+  {#if editorReady}
+    <footer>
+      {#if uploading}<span>Wird hochgeladen …</span>{/if}
+      {#if mode !== 'read'}<span>Zeile {info.line}, Spalte {info.column}</span>{/if}
+      {#if info.selected}<span>{info.selected} markiert</span>{/if}
+      <span>{words.words.toLocaleString('de-DE')} Wörter</span>
+      <span class="chars">{words.chars.toLocaleString('de-DE')} Zeichen</span>
+      <span class="lang">{langName}</span>
+    </footer>
+  {/if}
 {/snippet}
 
 {#if standalone}
@@ -270,6 +424,8 @@
       <button class="secondary" onclick={() => { ask = null; onclose() }}>Trotzdem schließen</button>
     </div>
   </Dialog>
+{:else if ask === 'versions'}
+  <EditorHistory {node} text={versionText} {lib} onclose={() => (ask = null)} />
 {:else if ask?.create}
   <Dialog title="Notiz anlegen?" onclose={() => (ask = null)}>
     <p>„{ask.create}“ gibt es noch nicht. Soll die Notiz im selben Ordner angelegt werden?</p>
@@ -361,27 +517,134 @@
   .title span.warn {
     color: var(--warning-text);
   }
-  .tool {
+  .mode {
+    width: 122px;
+    flex: none;
+    font-weight: 600;
+  }
+  .wide-only {
     display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: var(--control);
-    padding: 0 14px;
-    border: 1px solid var(--control-line);
+  }
+  .menu .narrow-only {
+    display: none;
+  }
+  .more {
+    position: relative;
+    flex: none;
+  }
+  .menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 20;
+    width: 270px;
+    padding: 6px;
+    border: 1px solid var(--line-strong);
     border-radius: var(--radius);
     background: var(--surface);
-    color: var(--text);
-    font-weight: 600;
+    box-shadow: var(--shadow-lg);
+  }
+  .menu > button,
+  .menu > a,
+  .font {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-height: var(--control);
+    padding: 0 10px;
+    border: 0;
+    border-radius: var(--radius-s);
+    background: none;
+    color: inherit;
+    text-align: left;
+    text-decoration: none;
     cursor: pointer;
   }
-  .tool:hover {
-    border-color: var(--accent);
-    background: var(--accent-soft);
-  }
-  .tool.on {
-    border-color: var(--accent);
-    background: var(--accent-soft);
+  .menu > button :global(svg:nth-of-type(2)) {
+    margin-left: auto;
     color: var(--accent);
+  }
+  .menu > :is(button, a):hover:not(:disabled) {
+    background: var(--hover);
+  }
+  .menu > button:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+  .menu hr {
+    margin: 6px 4px;
+    border: 0;
+    border-top: 1px solid var(--line);
+  }
+  .font {
+    cursor: default;
+  }
+  .font button {
+    width: 32px;
+    height: 32px;
+    border: 1px solid var(--control-line);
+    border-radius: var(--radius-s);
+    background: var(--surface);
+    cursor: pointer;
+  }
+  .font button:first-of-type {
+    margin-left: auto;
+  }
+  .notice,
+  .err {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .notice {
+    margin: 0;
+    padding: 4px 8px 4px 14px;
+    background: var(--accent-soft);
+    flex: none;
+  }
+  .notice span,
+  .err span {
+    flex: 1;
+  }
+  nav {
+    flex: none;
+    width: 230px;
+    padding: 10px 6px;
+    overflow: auto;
+    border-right: 1px solid var(--line);
+    background: var(--surface-2);
+  }
+  nav button {
+    display: block;
+    width: 100%;
+    padding: 6px 10px;
+    border: 0;
+    border-radius: var(--radius-s);
+    background: none;
+    text-align: left;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: pointer;
+  }
+  nav button:hover {
+    background: var(--hover);
+  }
+  footer {
+    display: flex;
+    gap: 18px;
+    padding: 4px 14px;
+    border-top: 1px solid var(--line);
+    background: var(--surface-2);
+    color: var(--muted);
+    font-size: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    flex: none;
+  }
+  .lang {
+    margin-left: auto;
   }
   .err {
     margin: 0;
@@ -399,7 +662,7 @@
     min-width: 0;
     height: 100%;
   }
-  .hidden {
+  .code.hidden {
     display: none;
   }
   .hint {
@@ -412,7 +675,8 @@
     overflow: auto;
     padding: 16px 24px;
     border-left: 1px solid var(--line);
-    background: var(--surface-2);
+    background: var(--surface);
+    font-size: calc(var(--editor-font, 14px) + 1px);
     line-height: 1.6;
     overflow-wrap: anywhere;
   }
@@ -436,6 +700,11 @@
   }
   .md :global(img) {
     max-width: 100%;
+  }
+  .md :global(mark) {
+    background: color-mix(in srgb, #ffd43b 45%, transparent);
+    color: inherit;
+    border-radius: 3px;
   }
   .md :global(li.task) {
     list-style: none;
@@ -510,7 +779,28 @@
     margin-top: 20px;
   }
   @media (max-width: 700px) {
-    .tool span {
+    .wide-only {
+      display: none;
+    }
+    .menu .narrow-only {
+      display: flex;
+    }
+    .mode {
+      width: 108px;
+      padding: 0 24px 0 10px;
+    }
+    nav {
+      position: absolute;
+      inset: 0 0 0 auto;
+      z-index: 10;
+      width: min(300px, 85%);
+      border-left: 1px solid var(--line-strong);
+      box-shadow: var(--shadow-lg);
+    }
+    .panes {
+      position: relative;
+    }
+    .chars {
       display: none;
     }
     .peers {

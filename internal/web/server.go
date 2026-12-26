@@ -71,6 +71,7 @@ type Server struct {
 	live        liveHub
 	uploadLocks sync.Map
 	grants      sync.Map // share password grant -> expiry
+	moves       sync.Map // move ticket -> expiry
 }
 
 type httpError struct {
@@ -109,7 +110,7 @@ func (s *Server) wrap(h handler) http.HandlerFunc {
 			code = he.code
 		case errors.Is(err, store.ErrNotFound):
 			code = http.StatusNotFound
-		case errors.Is(err, store.ErrExists):
+		case errors.Is(err, store.ErrExists), errors.Is(err, store.ErrChanged), errors.Is(err, store.ErrFolderGone):
 			code = http.StatusConflict
 		case errors.Is(err, store.ErrCycle), errors.Is(err, store.ErrNotEmpty):
 			code = http.StatusBadRequest
@@ -209,6 +210,7 @@ func (s *Server) open(h handler) http.HandlerFunc {
 // Handler builds the routes.
 func (s *Server) Handler() http.Handler {
 	s.Engine.OnPurge = func(ids []int64) { s.Thumbs.Remove(ids...) }
+	s.Engine.Editing = s
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /api/state", s.wrap(s.state))
@@ -237,6 +239,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/live/{id}/pull", s.open(s.livePull))
 	mux.HandleFunc("POST /api/live/{id}/presence", s.open(s.livePresence))
 	mux.HandleFunc("POST /api/live/{id}/leave", s.open(s.liveLeave))
+	mux.HandleFunc("POST /api/live/{id}/recreate", s.open(s.liveRecreate))
 	mux.HandleFunc("POST /api/nodes/{id}/mkdir", s.open(s.mkdir))
 	mux.HandleFunc("PATCH /api/nodes/{id}", s.open(s.patchNode))
 	mux.HandleFunc("GET /api/nodes/{id}/versions", s.open(s.versions))
@@ -292,6 +295,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/settings/totp/disable", s.open(s.totpDisable))
 	mux.HandleFunc("POST /api/backup", s.open(s.backupNow))
 	mux.HandleFunc("GET /api/backup/full", s.open(s.fullBackup))
+	mux.HandleFunc("POST /api/backup/move", s.open(s.startMove))
 	mux.HandleFunc("POST /api/restore/upload", s.wrap(s.restoreUpload))
 	mux.HandleFunc("POST /api/restore/apply", s.wrap(s.restoreApply))
 

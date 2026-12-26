@@ -108,6 +108,38 @@ func TestWebDAV(t *testing.T) {
 	if res, got := do("GET", "/ordner/datei.bin", "dav-kennwort", nil); res.StatusCode != 200 || !bytes.Equal(got, data) {
 		t.Fatalf("get: %d, %d bytes", res.StatusCode, len(got))
 	}
+
+	// Stored pages must not run script next to the files.
+	if res, _ := do("PUT", "/seite.html", "dav-kennwort", []byte("<script>1</script>")); res.StatusCode != http.StatusCreated {
+		t.Fatalf("put page: %d", res.StatusCode)
+	}
+	if res, _ := do("GET", "/seite.html", "dav-kennwort", nil); !strings.Contains(res.Header.Get("Content-Security-Policy"), "sandbox") {
+		t.Fatal("pages over WebDAV are not sandboxed")
+	}
+
+	// An upload over a note that is open in the editor is merged, and neither
+	// its link nor its encryption gets lost.
+	note := e.upload(store.RootID, "n.md", []byte("eins\n\nzwei\n\ndrei\n"), true)
+	link := e.share(note)
+	ed := e.editor(note, "A")
+	if _, got := do("GET", "/n.md", "dav-kennwort", nil); string(got) != "eins\n\nzwei\n\ndrei\n" {
+		t.Fatalf("note: %q", got)
+	}
+	ed.insert("eins", "Browser ")
+	if res, _ := do("PUT", "/n.md", "dav-kennwort", []byte("eins\n\nzwei\n\ndrei DAV\n")); res.StatusCode >= 300 {
+		t.Fatalf("put note: %d", res.StatusCode)
+	}
+	want := "Browser eins\n\nzwei\n\ndrei DAV\n"
+	eventually(t, "WebDAV upload is merged", func() bool {
+		_, got := do("GET", "/n.md", "dav-kennwort", nil)
+		return string(got) == want
+	})
+	if got := string(e.must("GET", "/s/"+link+"/dl", nil)); got != want {
+		t.Fatalf("share: %q", got)
+	}
+	if n, _ := e.engine.Store.Child(store.RootID, "n.md"); n == nil || !n.Encrypted {
+		t.Fatal("the note is not encrypted any more")
+	}
 	if res, got := do("GET", "/ordner/datei.bin", "dav-kennwort", nil, "Range", "bytes=1048570-1048579"); res.StatusCode != http.StatusPartialContent || !bytes.Equal(got, data[1048570:1048580]) {
 		t.Fatalf("range: %d %d", res.StatusCode, len(got))
 	}

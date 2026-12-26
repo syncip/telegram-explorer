@@ -16,6 +16,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -383,4 +384,95 @@ func TestStaticFiles(t *testing.T) {
 			t.Fatalf("%s: %d", p, res.StatusCode)
 		}
 	}
+}
+
+// A picture or link in a note can send any GET with the reader's session, so
+// that alone must not shut the server down.
+func TestMoveNeedsTicket(t *testing.T) {
+	e := newEnv(t)
+	e.setup()
+	moved := make(chan struct{}, 1)
+	e.server.OnMoved = func() { moved <- struct{}{} }
+	for _, q := range []string{"1", "falsch"} {
+		if res, _ := e.do("GET", "/api/backup/full?move="+q, nil); res.StatusCode != http.StatusForbidden {
+			t.Fatalf("move=%s: %d", q, res.StatusCode)
+		}
+	}
+	if e.server.movedAt() != "" {
+		t.Fatal("the server was put out of service")
+	}
+	if res, _ := e.do("POST", "/api/backup/move", nil, "X-Telex", ""); res.StatusCode != http.StatusForbidden {
+		t.Fatalf("ticket without the header: %d", res.StatusCode)
+	}
+	var out struct{ Ticket string }
+	json.Unmarshal(e.must("POST", "/api/backup/move", nil), &out)
+	e.must("GET", "/api/backup/full?move="+out.Ticket, nil)
+	if e.server.movedAt() == "" {
+		t.Fatal("the move did not happen")
+	}
+	if res, _ := e.do("GET", "/api/backup/full?move="+out.Ticket, nil); res.StatusCode != http.StatusForbidden {
+		t.Fatalf("ticket used twice: %d", res.StatusCode)
+	}
+	<-moved
+}
+
+// Whoever sends the password form of a share slowly must not hold up others.
+func TestSlowShareFormBlocksNobody(t *testing.T) {
+	e := newEnv(t)
+	e.setup()
+	id := e.upload(store.RootID, "a.txt", []byte("a"), false)
+	var share struct{ Token string }
+	json.Unmarshal(e.must("POST", "/api/shares", map[string]any{"nodeId": id, "password": "geheim"}), &share)
+	conn, err := net.Dial("tcp", strings.TrimPrefix(e.srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	fmt.Fprintf(conn, "POST /s/%s HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 100\r\n\r\npass", share.Token)
+	time.Sleep(200 * time.Millisecond)
+	start := time.Now()
+	res, err := e.client.PostForm(e.srv.URL+"/s/"+share.Token, url.Values{"password": {"geheim"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusSeeOther || time.Since(start) > 5*time.Second {
+		t.Fatalf("got %d after %s", res.StatusCode, time.Since(start))
+	}
+}
+
+// Connections that never log in are limited; the place is free again after.
+func TestSFTPLimitsWaitingConnections(t *testing.T) {
+	e := newEnv(t)
+	e.setup()
+	dial := e.sftp()
+	dial() // logged in, does not count
+	var addr string
+	for _, c := range e.sftpAddrs {
+		addr = c
+	}
+	var conns []net.Conn
+	greeted := func() bool {
+		c, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conns = append(conns, c)
+		c.SetReadDeadline(time.Now().Add(3 * time.Second))
+		n, _ := c.Read(make([]byte, 4))
+		return n > 0
+	}
+	open := 0
+	for range 20 {
+		if greeted() {
+			open++
+		}
+	}
+	if open != 16 {
+		t.Fatalf("%d connections may wait, want 16", open)
+	}
+	for _, c := range conns {
+		c.Close()
+	}
+	eventually(t, "login works again", greeted)
 }

@@ -413,7 +413,7 @@
   }
 
   function newTextDocument(parent = currentId) {
-    ask('Neues Textdokument', 'Name', 'Notiz.txt', async (name) => {
+    ask('Neues Textdokument', 'Name', 'Notiz.md', async (name) => {
       const node = await post(`/nodes/${parent}/textfile`, { name })
       await load()
       editing = node
