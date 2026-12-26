@@ -241,12 +241,13 @@ func (s *Server) liveJoin(w http.ResponseWriter, r *http.Request) error {
 	})
 }
 
-// state is what a pull reports besides the changes.
+// state is what a pull reports besides the changes. The answer is written after
+// the lock is released, so it holds copies of what goes on changing.
 func (d *liveDoc) state(self string) map[string]any {
-	peers := []*livePeer{}
+	peers := []livePeer{}
 	for _, p := range d.peers {
 		if p.ID != self {
-			peers = append(peers, p)
+			peers = append(peers, *p)
 		}
 	}
 	return map[string]any{
