@@ -11,6 +11,7 @@
   let password = $state('')
   let maxDownloads = $state(share.maxDownloads)
   let newLink = $state(false)
+  let captcha = $state(share.captcha)
   let error = $state('')
   let busy = $state(false)
 
@@ -20,7 +21,7 @@
     e.preventDefault()
     error = ''
     busy = true
-    const body = { maxDownloads: Number(maxDownloads), newLink }
+    const body = { maxDownloads: Number(maxDownloads), newLink, captcha }
     if (unit !== KEEP) body.expiresMinutes = unit * Number(amount)
     if (passwordMode !== 'keep') body.password = passwordMode === 'set' ? password : ''
     try {
@@ -47,6 +48,7 @@
       <label>Neues Kennwort<input type="password" bind:value={password} required autocomplete="new-password" /></label>
     {/if}
     <label>Maximale Downloads (0 = unbegrenzt, bisher {share.downloads})<input type="number" min="0" step="1" required bind:value={maxDownloads} /></label>
+    <label class="check"><input type="checkbox" bind:checked={captcha} /> Schutz vor Bots (prüft, ob ein Mensch den Link öffnet)</label>
     <label class="check"><input type="checkbox" bind:checked={newLink} /> Neuen Link erzeugen</label>
     {#if newLink}<p class="note">Der bisherige Link funktioniert danach nicht mehr.</p>{/if}
     {#if error}<p class="err" role="alert">{error}</p>{/if}

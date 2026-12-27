@@ -1,13 +1,11 @@
 <script>
   import { api } from './api.js'
-  import EditorPage from './EditorPage.svelte'
   import Explorer from './Explorer.svelte'
-
-  // /?edit=ID shows only the editor, for the Android app.
-  const editId = Number(new URLSearchParams(location.search).get('edit')) || 0
   import Gate from './Gate.svelte'
   import { live, on, startLive, stopLive } from './live.js'
 
+  // /?edit=ID shows only the editor, for the Android app.
+  const editId = Number(new URLSearchParams(location.search).get('edit')) || 0
   let app = $state(null)
 
   async function refresh() {
@@ -48,15 +46,33 @@
     if (!open) seenReady = false
     else if (app.telegram?.step === 'ready') seenReady = true
   })
-  const ready = $derived(open && (app.telegram?.step === 'ready' || (seenReady && app.telegram?.step === 'connecting')))
+
+  // Whoever only uses other storages can leave the login of Telegram for later.
+  const SKIP = 'telex-without-telegram'
+  let skipped = $state(readSkip())
+  function readSkip() {
+    try {
+      return localStorage.getItem(SKIP) === '1'
+    } catch {
+      return false
+    }
+  }
+  function skip(on) {
+    skipped = on
+    try {
+      on ? localStorage.setItem(SKIP, '1') : localStorage.removeItem(SKIP)
+    } catch {}
+  }
+
+  const ready = $derived(open && (['ready', 'off'].includes(app.telegram?.step) || skipped || (seenReady && app.telegram?.step === 'connecting')))
 </script>
 
 {#if app}
   {#if ready && editId}
-    <EditorPage id={editId} />
+    {#await import('./EditorPage.svelte') then { default: EditorPage }}<EditorPage id={editId} />{/await}
   {:else if ready}
-    <Explorer {app} onlogout={refresh} />
+    <Explorer {app} onlogout={refresh} onconnect={() => skip(false)} />
   {:else}
-    <Gate state={app} onchange={refresh} />
+    <Gate state={app} onchange={refresh} onskip={() => skip(true)} />
   {/if}
 {/if}

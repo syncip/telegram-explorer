@@ -1,12 +1,20 @@
+<script module>
+  // What the server answered last shows at once, while it is asked again.
+  let known = null
+</script>
+
 <script>
+  import { untrack } from 'svelte'
   import { api, copyText, formatSize, post } from './api.js'
   import Dialog from './Dialog.svelte'
   import Icon from './Icon.svelte'
+  import StorageSettings from './StorageSettings.svelte'
   import { getTheme, setTheme } from './theme.js'
 
-  let { app, onclose } = $props()
+  // tab and start open a certain place right away, start is for the storages.
+  let { app, tab: first = 'general', start, onclose, onconnect, onopen } = $props()
 
-  let info = $state(null)
+  let info = $state(known)
   let content = $state()
   let current = $state('')
   let next = $state('')
@@ -24,7 +32,7 @@
   let theme = $state(getTheme())
   let limitUp = $state(0)
   let limitDown = $state(0)
-  let tab = $state('general')
+  let tab = $state(first)
   let bots = $state([])
   let botToken = $state('')
   let botBusy = $state(false)
@@ -74,12 +82,17 @@
       : 'Der Download läuft. Bewahre die Datei sicher auf.'
   }
 
-  const TABS = [
+  const step = $derived(app.telegram?.step)
+  const hasTelegram = $derived(step !== 'off')
+  const TABS = $derived([
     { id: 'general', label: 'Allgemein', icon: 'settings' },
-    { id: 'storage', label: 'Speicher', icon: 'storage' },
+    { id: 'storages', label: 'Speicher', icon: 'storage' },
+    ...(hasTelegram ? [{ id: 'telegram', label: 'Telegram', icon: 'plane' }] : []),
     { id: 'security', label: 'Sicherheit', icon: 'shield' },
-    { id: 'access', label: 'Zugänge', icon: 'link' },
-  ]
+    // They only serve the files at Telegram.
+    ...(hasTelegram ? [{ id: 'access', label: 'Zugänge', icon: 'link' }] : []),
+    { id: 'backup', label: 'Backup', icon: 'backup' },
+  ])
 
   function show(id) {
     tab = id
@@ -109,20 +122,24 @@
 
   async function load() {
     loadSessions().catch(() => {})
-    info = await api('/settings')
+    info = known = await api('/settings')
+    fill()
+    if (info.bots) bots = await api('/settings/bots')
+  }
+
+  function fill() {
     blockMiB = info.blockMiB
     sftpKeys = info.sftpKeys ?? ''
     autoLock = info.autoLock
     autoVerify = info.autoVerify
     limitUp = toMiB(info.limitUp)
     limitDown = toMiB(info.limitDown)
-    if (info.bots) bots = await api('/settings/bots')
   }
 
   // Bots connect in the background, so their state is fetched again while
-  // the storage tab is open.
+  // their tab is open.
   $effect(() => {
-    if (tab !== 'storage' || !info?.bots) return
+    if (tab !== 'telegram' || !info?.bots) return
     const timer = setInterval(async () => {
       try {
         bots = await api('/settings/bots')
@@ -165,6 +182,7 @@
   }
 
   $effect(() => {
+    if (info) untrack(fill)
     load().catch((err) => (error = err.message))
   })
 
@@ -254,21 +272,11 @@
 
     <div class="side">
       <div class="content" role="tabpanel" bind:this={content}>
-        {#if !info}
+        {#if tab === 'storages'}
+          <StorageSettings {app} {start} {onopen} onconnect={() => { onclose(); onconnect() }} ontelegram={() => show('telegram')} />
+        {:else if !info}
           <p>{error ? 'Die Einstellungen konnten nicht geladen werden.' : 'Wird geladen …'}</p>
         {:else if tab === 'general'}
-          <section>
-            <h3>Überblick</h3>
-            <dl>
-              <dt>Telegram</dt><dd>{app.telegram?.user ?? 'nicht verbunden'}</dd>
-              <dt>Segmentgröße</dt><dd>{info.blockMiB} MiB</dd>
-              <dt>Letztes Backup</dt><dd>{info.backupAt ? new Date(info.backupAt).toLocaleString('de-DE') : 'Noch keines'}</dd>
-              {#if info.diskFree >= 0}<dt>Frei auf dem Server</dt><dd>{formatSize(info.diskFree)}</dd>{/if}
-              <dt>Zwei-Faktor</dt><dd>{info.totpEnabled ? 'Aktiv' : 'Aus'}</dd>
-              <dt>SFTP</dt><dd>{info.sftpEnabled ? 'Aktiv' : 'Aus'}</dd>
-              <dt>WebDAV</dt><dd>{info.webdavEnabled ? 'Aktiv' : 'Aus'}</dd>
-            </dl>
-          </section>
           <section>
             <h3>Darstellung</h3>
             <div class="themes" role="radiogroup" aria-label="Darstellung">
@@ -277,7 +285,18 @@
               {/each}
             </div>
           </section>
-          {#if info.canNotify}
+          <section>
+            <h3>Überblick</h3>
+            <dl>
+              {#if hasTelegram}<dt>Telegram</dt><dd>{app.telegram?.user ?? 'nicht verbunden'}</dd>{/if}
+              {#if info.diskFree >= 0}<dt>Frei auf diesem Server</dt><dd>{formatSize(info.diskFree)}</dd>{/if}
+              {#if hasTelegram}<dt>Letztes Backup</dt><dd>{info.backupAt ? new Date(info.backupAt).toLocaleString('de-DE') : 'Noch keines'}</dd>{/if}
+              <dt>Zwei-Faktor-Anmeldung</dt><dd>{info.totpEnabled ? 'Aktiv' : 'Aus'}</dd>
+              {#if hasTelegram}<dt>Zugang per SFTP</dt><dd>{info.sftpEnabled ? 'Aktiv' : 'Aus'}</dd>
+              <dt>Zugang per WebDAV</dt><dd>{info.webdavEnabled ? 'Aktiv' : 'Aus'}</dd>{/if}
+            </dl>
+          </section>
+          {#if info.canNotify && hasTelegram}
             <section>
               <h3>Benachrichtigungen</h3>
               <p>Meldet neue Anmeldungen, gesperrte Fehlversuche, hängende Uploads, fehlgeschlagene Backups und fehlende Dateien als Erinnerung in „Gespeicherte Nachrichten“ bei Telegram. Dateinamen stehen darin im Klartext.</p>
@@ -285,7 +304,7 @@
               <button class="secondary" onclick={testNotify}>Testnachricht senden</button>
             </section>
           {/if}
-        {:else if tab === 'storage'}
+        {:else if tab === 'telegram'}
           <section>
             <h3>Segmentgröße</h3>
             <p>Größere Dateien werden in Segmente geteilt, jedes ist eine Nachricht bei Telegram. Bei einem Abbruch wird nur das laufende Segment wiederholt.</p>
@@ -352,15 +371,16 @@
             </label>
           </section>
 
-          <section>
+        {:else if tab === 'backup'}
+          {#if hasTelegram}<section>
             <h3>Backup der Metadaten</h3>
             <p>{info.backupAt ? `Letztes Backup: ${new Date(info.backupAt).toLocaleString('de-DE')}` : 'Noch kein Backup'}. Backups liegen verschlüsselt im Speicherkanal.</p>
             <button class="secondary" onclick={() => run(() => post('/backup'), 'Backup wurde gespeichert.')}>Jetzt sichern</button>
-          </section>
+          </section>{/if}
 
           <section>
             <h3>Komplett-Backup für einen Umzug</h3>
-            <p>Eine Datei mit allem, was dieser Server weiß: Ordner und Dateinamen, Telegram-Anmeldung, Konten und angemeldete Geräte, Freigaben, Einstellungen, noch nicht hochgeladene Dateien, Vorschaubilder und Editor-Entwürfe. Sie ist mit deiner Passphrase verschlüsselt.</p>
+            <p>Eine Datei mit allem, was dieser Server weiß: Ordner und Dateinamen, Telegram-Anmeldung, verbundene Speicher, Konten und angemeldete Geräte, Freigaben, Einstellungen, noch nicht hochgeladene Dateien, Vorschaubilder und Editor-Entwürfe. Sie ist mit deiner Passphrase verschlüsselt.</p>
             <p>Auf einem neuen Server startest du den Container mit leerem Volume und wählst bei der Einrichtung „Aus Backup wiederherstellen“. Dort geht es genau an dieser Stelle weiter.</p>
             <label class="check"><input type="checkbox" bind:checked={moveAway} /> Diesen Server danach stilllegen (für einen Umzug)</label>
             <button class="secondary" onclick={fullBackup}>Komplett-Backup herunterladen</button>
@@ -438,7 +458,8 @@
             {/if}
           </section>
         {:else}
-          <section>
+          <p>Damit andere Programme und Geräte auf die Dateien bei Telegram zugreifen. Eigene Server bindest du unter „Speicher“ ein.</p>
+          <section class="first">
             <h3>SFTP</h3>
             <p>{info.sftpEnabled ? `Aktiv, Benutzer „${info.username}“, Port 2222.` : 'Aus, der Port ist geschlossen. Mit einem Kennwort oder einem SSH-Schlüssel wird SFTP eingeschaltet.'}</p>
             <form onsubmit={saveSftp}>
@@ -541,7 +562,7 @@
     padding: 20px 0;
     border-top: 1px solid var(--line);
   }
-  section:first-child {
+  section:is(:first-child, .first) {
     border-top: 0;
     padding-top: 0;
   }
@@ -730,9 +751,10 @@
       padding: 8px;
       border-right: 0;
       border-bottom: 1px solid var(--line);
+      overflow-x: auto;
     }
     .tabs button {
-      flex: 1;
+      flex: 1 0 68px;
       flex-direction: column;
       justify-content: center;
       gap: 3px;

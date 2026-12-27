@@ -90,10 +90,13 @@ type Engine struct {
 	OnPurge func(ids []int64)
 	// OnIdleLock locks the server after the time set with SetAutoLock.
 	OnIdleLock func()
-	lastUse    atomic.Int64 // unix seconds
-	readers    atomic.Int64 // open files
-	sweeping   atomic.Bool
-	notes      notes
+	// Busy reports work outside of the engine that must not be cut off by the
+	// automatic lock.
+	Busy     func() bool
+	lastUse  atomic.Int64 // unix seconds
+	readers  atomic.Int64 // open files
+	sweeping atomic.Bool
+	notes    notes
 
 	up, down           Throttle
 	upMeter, downMeter Meter

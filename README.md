@@ -1,6 +1,6 @@
 # Telegram Explorer
 
-A self-hosted file manager with a Windows Explorer look that uses your own Telegram account as storage. Upload large files, sort them into folders, share them by link and reach them over SFTP. Files can be encrypted so that Telegram only ever sees random data.
+A self-hosted file manager with a Windows Explorer look that uses your own Telegram account as storage, and shows your SFTP, FTP and WebDAV servers next to it. Upload large files, sort them into folders, share them by link and reach them over SFTP. Files can be encrypted so that Telegram only ever sees random data.
 
 ![Telegram Explorer showing folders and files](docs/images/explorer.png)
 
@@ -16,6 +16,8 @@ A self-hosted file manager with a Windows Explorer look that uses your own Teleg
 - [Configuration](#configuration)
 - [Reverse proxy](#reverse-proxy)
 - [Using it](#using-it)
+- [More storages](#more-storages)
+- [Bot protection for shares](#bot-protection-for-shares)
 - [Text editor](#text-editor)
 - [SFTP](#sftp)
 - [WebDAV](#webdav)
@@ -31,11 +33,12 @@ A self-hosted file manager with a Windows Explorer look that uses your own Teleg
 ## Features
 
 - **Explorer interface:** folder tree, list and grid view, drag and drop, cut and paste, context menus, search, preview, light and dark mode (following the system or chosen by hand), and a layout that works on phones.
-- **Previews and live updates:** photos and videos show a small preview in the grid (made on the server with ffmpeg, encrypted like the file itself), and changes from another browser, the Android app, SFTP or WebDAV appear right away without reloading.
+- **Previews and live updates:** photos and videos show a small preview in the list and the grid (made on the server with ffmpeg, encrypted like the file itself), and changes from another browser, the Android app, SFTP or WebDAV appear right away without reloading.
 - **Android app:** a native app with fingerprint lock, background uploads, sharing from other apps and downloads, see [Android app](#android-app).
+- **More storages:** connect your own servers over SFTP, FTP(S) or WebDAV, for example a NAS or Nextcloud. They appear in the sidebar beside Telegram, and files can be copied and moved between all of them. See [More storages](#more-storages).
 - **Large files:** files of any size are split into segments. Uploads resume after an interruption and failed transfers are retried. Each file shows whether it is on its way to the server, on its way to Telegram or finished.
 - **Optional encryption:** encrypted files are unreadable to Telegram. Unencrypted files stay normal documents you can download directly in Telegram.
-- **Sharing:** public links with optional password, a lifetime from one minute to 100 years, and a download limit. Links open images, videos and PDFs directly. Shared files are marked in the list, and a share can be changed or ended at any time, including a new link.
+- **Sharing:** public links with optional password, a lifetime from one minute to 100 years, a download limit and [protection against bots](#bot-protection-for-shares). Links open images, videos and PDFs directly. Shared files are marked in the list, and a share can be changed or ended at any time, including a new link.
 - **Download helpers:** bots that download alongside your account, each adding about 5 MB/s. The app can create them at @BotFather itself.
 - **Speed limits:** separate limits for traffic to and from Telegram. The status bar shows the current speed and switches the limit with one click.
 - **SFTP and WebDAV:** browse, upload and download with any SFTP client, or mount the storage as a drive over WebDAV with HTTPS. Both stay off until you switch them on.
@@ -160,7 +163,7 @@ Settings are read from environment variables, usually through `.env`.
 | `TG_APP_ID` | | Telegram API ID. Required with the `telegram` backend. |
 | `TG_APP_HASH` | | Telegram API hash. Required with the `telegram` backend. |
 | `TRUST_PROXY` | off | `1` trusts `X-Forwarded-*` headers. Use it only behind a reverse proxy. |
-| `STORAGE_BACKEND` | `telegram` | `local` keeps files in a folder instead, for testing without Telegram. |
+| `STORAGE_BACKEND` | `telegram` | `none` runs without Telegram, with connected servers only. `local` keeps files in a folder instead, for testing. |
 | `DATA_DIR` | `/data` | Location of the database and temporary upload files. |
 | `HTTP_ADDR` | `:8080` | Listen address of the web interface. |
 | `SFTP_ADDR` | `:2222` | Listen address of the SFTP server. |
@@ -207,12 +210,48 @@ To run without a proxy, set `TRUST_PROXY=0` and change the port line to `8080:80
 - **Unfinished uploads:** they appear in their folder as a `.tmp` row with their progress. *Fortsetzen* continues after you pick the same file again, *Verwerfen* removes it. Unfinished uploads are deleted after 7 days.
 - **Folder defaults:** *Eigenschaften* on a folder sets whether uploads into it are encrypted. This also applies to SFTP.
 - **Columns:** open *Spalten* or right-click the column header. Drag a column edge to resize it.
-- **Share:** right-click a file and choose *Teilen*. Links open images, videos, audio, PDFs and text directly, and other files start downloading. Folders and links with a download limit show a page with a download button, so that link previews in chat apps do not use up the limit. Active shares are listed under *Freigaben*, where each one can be ended.
+- **Share:** right-click a file and choose *Teilen*. Links open images, videos, audio, PDFs and text directly, and other files start downloading. Folders and links with a download limit show a page with a download button, so that link previews in chat apps do not use up the limit. Active shares are listed under *Freigaben*, where each one can be ended and a click on its location opens the folder with the file marked.
 - **Check files:** *Datei prüfen* or *Ordner prüfen* asks Telegram whether every segment still exists with the right size. *Inhalt prüfen* downloads the file and also detects changed content.
 - **Older versions:** when a file is overwritten, the previous one moves to the trash. *Eigenschaften* lists these versions, to download or restore them. Share links move along to the restored version.
 - **Lock the vault:** *Tresor sperren* forgets the key until the passphrase is entered again. Until then uploads, shares, SFTP and WebDAV pause. The settings can do this automatically after a time without use.
 - **Notifications:** switch them on under *Einstellungen*. They arrive as reminders in *Saved Messages* and contain file names in plain text.
 - **Log:** *Protokoll* can be filtered by level and category and keeps the latest 5,000 entries.
+
+## More storages
+
+*Einstellungen → Speicher* adds, changes and removes storages. The plus next to *Speicher* in the sidebar leads there as well.
+
+| Kind | Notes |
+|---|---|
+| SFTP | Password or private key. |
+| FTP | With TLS (explicit or implicit) or without. Without TLS, password and files travel in clear text. |
+| WebDAV | Nextcloud, ownCloud, a NAS and others, over HTTPS or HTTP. |
+
+- **First connection:** an SFTP host key, or a certificate the system does not trust, is shown once for you to confirm. If it changes later, the connection stops until you confirm the new one.
+- **Between storages:** copy and paste or drag files from one storage to another. Dragging within a storage moves, dragging to another one copies. Hold Ctrl to copy or Shift to move. Transfers run on the server, continue without the browser and are retried after errors.
+- **Shares** work for files and folders on every storage.
+- **Credentials** are stored encrypted with your passphrase. Removing a storage only removes the connection, the files stay on the server.
+
+What is different from Telegram:
+
+- Files are stored as they are. The app does not encrypt them.
+- There is no trash and there are no older versions: deleting is final, and the app says so before.
+- There are no small previews, no file checks and no text editor. Opening a file shows a preview where the browser can.
+- Changes made on the server by others show up when a folder is opened again or refreshed.
+
+You can also do without Telegram: choose *Ohne Telegram weiter* when asked to connect it, or set `STORAGE_BACKEND=none`.
+
+## Bot protection for shares
+
+With *Schutz vor Bots* a share checks whether a person opens the link. It runs on your server and contacts no outside service. The visitor ticks a box, and usually that is all:
+
+1. The browser solves a small computing task, which makes mass requests expensive.
+2. How the box was reached and pressed separates hands from scripts and AI agents.
+3. In doubt the visitor reads digits that exist only as movement. Every single frame is plain noise, so a program that looks at screenshots finds nothing in it.
+
+A pass is good for one hour and a few downloads, for that share and that browser only.
+
+This stops crawlers, download scripts and general AI agents. It does not stop somebody who writes a solver for exactly this page, so use a password for anything confidential. The digits cannot be read by blind visitors. Protected links do not work with `curl` and download managers, which is the point.
 
 ## Text editor
 
@@ -245,7 +284,7 @@ sftp -P 2222 username@storage.example.com
 
 Written files first land in temporary storage and are transferred to Telegram when closed. If the connection breaks before that, the incomplete file is discarded and an existing one stays as it was. An overwritten file's old version moves to the trash.
 
-Plain FTP is deliberately not included, because it sends passwords in clear text.
+The app does not offer its files over plain FTP, because it sends passwords in clear text.
 
 ## Download helpers
 

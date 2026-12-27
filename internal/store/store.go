@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"log"
 	"mime"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -44,6 +46,21 @@ var (
 	ErrFolderGone = errors.New("der Zielordner wurde gelöscht")
 )
 
+// A share points at a node, or at a path on another storage.
+const sharesTable = `CREATE TABLE IF NOT EXISTS shares (
+	token         TEXT PRIMARY KEY,
+	node_id       INTEGER REFERENCES nodes(id) ON DELETE CASCADE,
+	remote_id     INTEGER REFERENCES remotes(id) ON DELETE CASCADE,
+	remote_path   TEXT NOT NULL DEFAULT '',
+	remote_dir    INTEGER NOT NULL DEFAULT 0,
+	captcha       INTEGER NOT NULL DEFAULT 0,
+	password_hash TEXT NOT NULL DEFAULT '',
+	expires_at    INTEGER NOT NULL DEFAULT 0,
+	max_downloads INTEGER NOT NULL DEFAULT 0,
+	downloads     INTEGER NOT NULL DEFAULT 0,
+	created_at    INTEGER NOT NULL
+)`
+
 const schema = `
 CREATE TABLE IF NOT EXISTS nodes (
 	id          INTEGER PRIMARY KEY,
@@ -77,15 +94,32 @@ CREATE TABLE IF NOT EXISTS blocks (
 	PRIMARY KEY (node_id, idx)
 );
 CREATE TABLE IF NOT EXISTS orphans (msg_id INTEGER PRIMARY KEY);
-CREATE TABLE IF NOT EXISTS shares (
-	token         TEXT PRIMARY KEY,
-	node_id       INTEGER NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
-	password_hash TEXT NOT NULL DEFAULT '',
-	expires_at    INTEGER NOT NULL DEFAULT 0,
-	max_downloads INTEGER NOT NULL DEFAULT 0,
-	downloads     INTEGER NOT NULL DEFAULT 0,
-	created_at    INTEGER NOT NULL
+-- Other storages. config is sealed with the vault, it holds passwords.
+CREATE TABLE IF NOT EXISTS remotes (
+	id         INTEGER PRIMARY KEY AUTOINCREMENT,
+	name       TEXT NOT NULL,
+	kind       TEXT NOT NULL,
+	config     BLOB NOT NULL,
+	created_at INTEGER NOT NULL
 );
+-- Copies between storages, and uploads on their way to another storage.
+CREATE TABLE IF NOT EXISTS transfers (
+	id         INTEGER PRIMARY KEY AUTOINCREMENT,
+	src        TEXT NOT NULL,
+	dst        TEXT NOT NULL,
+	name       TEXT NOT NULL,
+	is_dir     INTEGER NOT NULL DEFAULT 0,
+	size       INTEGER NOT NULL DEFAULT 0,
+	mtime      INTEGER NOT NULL DEFAULT 0,
+	move       INTEGER NOT NULL DEFAULT 0,
+	overwrite  INTEGER NOT NULL DEFAULT 0,
+	state      TEXT NOT NULL DEFAULT 'pending',
+	error      TEXT NOT NULL DEFAULT '',
+	attempts   INTEGER NOT NULL DEFAULT 0,
+	next_try   INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL
+);
+` + sharesTable + `;
 CREATE INDEX IF NOT EXISTS shares_node ON shares(node_id);
 CREATE TABLE IF NOT EXISTS uploads (
 	id         TEXT PRIMARY KEY,
@@ -136,6 +170,7 @@ const (
 	KindLogin    = "login"
 	KindTelegram = "telegram"
 	KindSystem   = "system"
+	KindStorage  = "storage"
 )
 
 const eventsKept = 5000
@@ -194,6 +229,8 @@ var migrations = []struct{ table, column, def string }{
 	{"nodes", "verify_status", "TEXT NOT NULL DEFAULT ''"},
 	{"nodes", "verify_note", "TEXT NOT NULL DEFAULT ''"},
 	{"nodes", "verified_at", "INTEGER NOT NULL DEFAULT 0"},
+	// An upload to another storage has the path of its folder here.
+	{"uploads", "target", "TEXT NOT NULL DEFAULT ''"},
 }
 
 // Verification results. VerifyError means the check could not finish, which
@@ -273,6 +310,15 @@ type Share struct {
 	MaxDownloads int    `json:"maxDownloads"`
 	Downloads    int    `json:"downloads"`
 	CreatedAt    int64  `json:"createdAt"`
+	// FolderID is the folder that holds the file and Folder the names on the
+	// way there, without the root. Only Shares fills them in, for live files.
+	FolderID int64    `json:"folderId,omitempty"`
+	Folder   []string `json:"folder,omitempty"`
+	// RemoteID and Path are set for files on another storage, NodeID is 0 then.
+	RemoteID int64  `json:"remote,omitempty"`
+	Path     string `json:"path,omitempty"`
+	// Captcha asks visitors to show that they are human.
+	Captcha bool `json:"captcha"`
 }
 
 // Upload is an unfinished resumable web upload.
@@ -286,6 +332,9 @@ type Upload struct {
 	Overwrite bool
 	MTime     int64
 	CreatedAt int64
+	// Target is the folder on another storage, as a Ref. ParentID is the root
+	// then and means nothing.
+	Target string
 }
 
 // Store wraps the database.
@@ -294,6 +343,7 @@ type Store struct {
 	// quiet counts writes that do not change files, like log lines and
 	// session renewals, so FileChanges can leave them out.
 	quiet atomic.Int64
+	tree  treeCache
 }
 
 // Open creates or opens the database.
@@ -336,7 +386,35 @@ func migrate(db *sql.DB) error {
 			return err
 		}
 	}
-	return nil
+	return migrateShares(db)
+}
+
+// migrateShares lets shares point at other storages: node_id was required
+// before, which SQLite can only change with a new table.
+func migrateShares(db *sql.DB) error {
+	var old int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('shares') WHERE name = 'remote_id'`).Scan(&old); err != nil || old > 0 {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, q := range []string{
+		`ALTER TABLE shares RENAME TO shares_old`,
+		`DROP INDEX IF EXISTS shares_node`,
+		sharesTable,
+		`INSERT INTO shares(token, node_id, password_hash, expires_at, max_downloads, downloads, created_at)
+			SELECT token, node_id, password_hash, expires_at, max_downloads, downloads, created_at FROM shares_old`,
+		`DROP TABLE shares_old`,
+		`CREATE INDEX shares_node ON shares(node_id)`,
+	} {
+		if _, err := tx.Exec(q); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // Close closes the database.
@@ -421,56 +499,15 @@ func (s *Store) Child(parent int64, name string) (*Node, error) {
 
 // List returns the live children of a folder.
 func (s *Store) List(parent int64) ([]*Node, error) {
-	list, err := s.nodes(`SELECT `+nodeCols+` FROM nodes WHERE parent_id = ? AND trashed_at IS NULL ORDER BY is_dir DESC, name COLLATE NOCASE`, parent)
+	list, err := s.children(parent)
 	if err != nil {
 		return nil, err
 	}
 	return list, s.addFolderTotals(list)
 }
 
-const liveTree = `WITH RECURSIVE t(id) AS (
-	SELECT id FROM nodes WHERE parent_id = ? AND trashed_at IS NULL
-	UNION ALL SELECT n.id FROM nodes n JOIN t ON n.parent_id = t.id WHERE n.trashed_at IS NULL) `
-
-// addFolderTotals fills in what a folder contains, recursively.
-func (s *Store) addFolderTotals(list []*Node) error {
-	for _, n := range list {
-		if !n.IsDir {
-			continue
-		}
-		err := s.db.QueryRow(liveTree+`SELECT COALESCE(SUM(is_dir = 0), 0), COALESCE(SUM(size), 0),
-			(SELECT COUNT(*) FROM blocks WHERE node_id IN (SELECT id FROM t))
-			FROM nodes WHERE id IN (SELECT id FROM t)`, n.ID).Scan(&n.FileCount, &n.Size, &n.Segments)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// Stats summarizes everything that is not in the trash, plus the trash itself.
-func (s *Store) Stats() (*Stats, error) {
-	st := &Stats{}
-	err := s.db.QueryRow(liveTree+`SELECT
-		COALESCE(SUM(is_dir = 0), 0), COALESCE(SUM(is_dir = 1), 0), COALESCE(SUM(size), 0),
-		COALESCE(SUM(is_dir = 0 AND encrypted = 1), 0), COALESCE(SUM(is_dir = 0 AND encrypted = 0), 0),
-		COALESCE(SUM(is_dir = 0 AND state = 'ready' AND verify_status = ''), 0),
-		COALESCE(SUM(verify_status = 'bad'), 0),
-		COALESCE(MAX(CASE WHEN is_dir = 0 AND state = 'ready' THEN ctime END), 0),
-		(SELECT COUNT(*) FROM blocks WHERE node_id IN (SELECT id FROM t)),
-		(SELECT COALESCE(SUM(size), 0) FROM blocks WHERE node_id IN (SELECT id FROM t))
-		FROM nodes WHERE id IN (SELECT id FROM t)`, RootID).
-		Scan(&st.Files, &st.Folders, &st.Size, &st.Encrypted, &st.Plain, &st.Unverified, &st.Corrupted, &st.LastUpload, &st.Segments, &st.Stored)
-	if err != nil {
-		return nil, err
-	}
-	var allFiles, allSize int64
-	if err := s.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(size), 0) FROM nodes WHERE is_dir = 0`).Scan(&allFiles, &allSize); err != nil {
-		return nil, err
-	}
-	st.TrashFiles, st.TrashSize = allFiles-st.Files, allSize-st.Size
-	err = s.db.QueryRow(liveTree+`SELECT COUNT(*) FROM shares s WHERE s.node_id IN (SELECT id FROM t) AND `+activeShare, RootID).Scan(&st.Shares)
-	return st, err
+func (s *Store) children(parent int64) ([]*Node, error) {
+	return s.nodes(`SELECT `+nodeCols+` FROM nodes WHERE parent_id = ? AND trashed_at IS NULL ORDER BY is_dir DESC, name COLLATE NOCASE`, parent)
 }
 
 // SetVerify stores the result of a check. A check also fills in an MD5 that
@@ -906,7 +943,7 @@ func (s *Store) StoredBlocks(after int64, limit int) ([]StoredBlock, error) {
 // Descendants returns all live files below a folder with their relative paths.
 func (s *Store) Descendants(folder int64, prefix string) (map[string]*Node, error) {
 	out := map[string]*Node{}
-	children, err := s.List(folder)
+	children, err := s.children(folder)
 	if err != nil {
 		return nil, err
 	}
@@ -1097,13 +1134,19 @@ func (s *Store) DeleteSetting(key string) error {
 	return err
 }
 
-const shareCols = `s.token, s.node_id, n.name, n.is_dir, s.password_hash, s.expires_at, s.max_downloads, s.downloads, s.created_at`
+const shareCols = `s.token, COALESCE(s.node_id, 0), COALESCE(n.name, ''), COALESCE(n.is_dir, 0), s.password_hash, s.expires_at, s.max_downloads, s.downloads, s.created_at,
+	COALESCE(s.remote_id, 0), s.remote_path, s.remote_dir, s.captcha`
 
 func scanShare(r scanner) (*Share, error) {
 	var sh Share
-	err := r.Scan(&sh.Token, &sh.NodeID, &sh.Name, &sh.IsDir, &sh.PasswordHash, &sh.ExpiresAt, &sh.MaxDownloads, &sh.Downloads, &sh.CreatedAt)
+	var remoteDir bool
+	err := r.Scan(&sh.Token, &sh.NodeID, &sh.Name, &sh.IsDir, &sh.PasswordHash, &sh.ExpiresAt, &sh.MaxDownloads, &sh.Downloads, &sh.CreatedAt,
+		&sh.RemoteID, &sh.Path, &remoteDir, &sh.Captcha)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
+	}
+	if sh.RemoteID != 0 {
+		sh.Name, sh.IsDir = path.Base(sh.Path), remoteDir
 	}
 	sh.HasPassword = sh.PasswordHash != ""
 	return &sh, err
@@ -1111,16 +1154,22 @@ func scanShare(r scanner) (*Share, error) {
 
 // CreateShare stores a share link.
 func (s *Store) CreateShare(sh *Share) error {
-	_, err := s.db.Exec(`INSERT INTO shares(token, node_id, password_hash, expires_at, max_downloads, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
-		sh.Token, sh.NodeID, sh.PasswordHash, sh.ExpiresAt, sh.MaxDownloads, time.Now().Unix())
+	var node, remote any
+	if sh.RemoteID != 0 {
+		remote = sh.RemoteID
+	} else {
+		node = sh.NodeID
+	}
+	_, err := s.db.Exec(`INSERT INTO shares(token, node_id, remote_id, remote_path, remote_dir, captcha, password_hash, expires_at, max_downloads, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sh.Token, node, remote, sh.Path, sh.RemoteID != 0 && sh.IsDir, sh.Captcha, sh.PasswordHash, sh.ExpiresAt, sh.MaxDownloads, time.Now().Unix())
 	return err
 }
 
 // Share returns a link by token. Links of trashed files count as gone.
 func (s *Store) Share(token string) (*Share, error) {
-	sh, err := scanShare(s.db.QueryRow(`SELECT `+shareCols+` FROM shares s JOIN nodes n ON n.id = s.node_id WHERE s.token = ?`, token))
-	if err != nil {
-		return nil, err
+	sh, err := scanShare(s.db.QueryRow(`SELECT `+shareCols+` FROM shares s LEFT JOIN nodes n ON n.id = s.node_id WHERE s.token = ?`, token))
+	if err != nil || sh.RemoteID != 0 {
+		return sh, err
 	}
 	n, err := s.Get(sh.NodeID)
 	if err != nil {
@@ -1134,7 +1183,7 @@ func (s *Store) Share(token string) (*Share, error) {
 
 // Shares lists all links.
 func (s *Store) Shares() ([]*Share, error) {
-	rows, err := s.db.Query(`SELECT ` + shareCols + ` FROM shares s JOIN nodes n ON n.id = s.node_id ORDER BY s.created_at DESC`)
+	rows, err := s.db.Query(`SELECT ` + shareCols + ` FROM shares s LEFT JOIN nodes n ON n.id = s.node_id ORDER BY s.created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -1152,8 +1201,22 @@ func (s *Store) Shares() ([]*Share, error) {
 	}
 	rows.Close()
 	for _, sh := range out {
-		n, err := s.Get(sh.NodeID)
-		sh.Trashed = err != nil || n.TrashedAt != 0 || !s.alive(n)
+		if sh.RemoteID != 0 {
+			if dir := strings.Trim(path.Dir(sh.Path), "/"); dir != "" {
+				sh.Folder = strings.Split(dir, "/")
+			}
+			continue
+		}
+		chain, err := s.Path(sh.NodeID)
+		sh.Trashed = err != nil || slices.ContainsFunc(chain, func(n *Node) bool { return n.TrashedAt != 0 })
+		if sh.Trashed || len(chain) < 2 {
+			continue
+		}
+		folders := chain[:len(chain)-1]
+		sh.FolderID = folders[len(folders)-1].ID
+		for _, n := range folders[1:] {
+			sh.Folder = append(sh.Folder, n.Name)
+		}
 	}
 	return out, nil
 }
@@ -1161,8 +1224,8 @@ func (s *Store) Shares() ([]*Share, error) {
 // UpdateShare saves a changed link. token is the one it had so far, because
 // sh may carry a new one.
 func (s *Store) UpdateShare(token string, sh *Share) error {
-	res, err := s.db.Exec(`UPDATE shares SET token = ?, password_hash = ?, expires_at = ?, max_downloads = ? WHERE token = ?`,
-		sh.Token, sh.PasswordHash, sh.ExpiresAt, sh.MaxDownloads, token)
+	res, err := s.db.Exec(`UPDATE shares SET token = ?, password_hash = ?, expires_at = ?, max_downloads = ?, captcha = ? WHERE token = ?`,
+		sh.Token, sh.PasswordHash, sh.ExpiresAt, sh.MaxDownloads, sh.Captcha, token)
 	if err != nil {
 		return err
 	}
@@ -1200,25 +1263,26 @@ func (s *Store) CountDownload(token string) (bool, error) {
 
 // CreateUpload registers a resumable upload.
 func (s *Store) CreateUpload(u *Upload) error {
-	_, err := s.db.Exec(`INSERT INTO uploads(id, parent_id, name, size, encrypted, overwrite, mtime, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		u.ID, u.ParentID, u.Name, u.Size, u.Encrypted, u.Overwrite, u.MTime, time.Now().Unix())
+	_, err := s.db.Exec(`INSERT INTO uploads(id, parent_id, name, size, encrypted, overwrite, mtime, created_at, target) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		u.ID, u.ParentID, u.Name, u.Size, u.Encrypted, u.Overwrite, u.MTime, time.Now().Unix(), u.Target)
 	return err
 }
 
 // Upload returns an unfinished upload.
 func (s *Store) Upload(id string) (*Upload, error) {
 	var u Upload
-	err := s.db.QueryRow(`SELECT id, parent_id, name, size, received, encrypted, overwrite, mtime, created_at FROM uploads WHERE id = ?`, id).
-		Scan(&u.ID, &u.ParentID, &u.Name, &u.Size, &u.Received, &u.Encrypted, &u.Overwrite, &u.MTime, &u.CreatedAt)
+	err := s.db.QueryRow(`SELECT id, parent_id, name, size, received, encrypted, overwrite, mtime, created_at, target FROM uploads WHERE id = ?`, id).
+		Scan(&u.ID, &u.ParentID, &u.Name, &u.Size, &u.Received, &u.Encrypted, &u.Overwrite, &u.MTime, &u.CreatedAt, &u.Target)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	return &u, err
 }
 
-// SetUploadReceived stores the upload offset.
+// SetUploadReceived stores the upload offset. That is no change to the files, or
+// every piece of an upload would make all clients load their folder again.
 func (s *Store) SetUploadReceived(id string, received int64) error {
-	_, err := s.db.Exec(`UPDATE uploads SET received = ? WHERE id = ?`, received, id)
+	_, err := s.quietExec(`UPDATE uploads SET received = ? WHERE id = ?`, received, id)
 	return err
 }
 
@@ -1230,7 +1294,14 @@ func (s *Store) DeleteUpload(id string) error {
 
 // UploadsIn returns the unfinished uploads of a folder.
 func (s *Store) UploadsIn(parent int64) ([]*Upload, error) {
-	rows, err := s.db.Query(`SELECT id, parent_id, name, size, received, encrypted, overwrite, mtime, created_at FROM uploads WHERE parent_id = ? ORDER BY name COLLATE NOCASE`, parent)
+	return s.uploads(`parent_id = ? AND target = ''`, parent)
+}
+
+// UploadsTo is like UploadsIn for a folder on another storage.
+func (s *Store) UploadsTo(target string) ([]*Upload, error) { return s.uploads(`target = ?`, target) }
+
+func (s *Store) uploads(where string, args ...any) ([]*Upload, error) {
+	rows, err := s.db.Query(`SELECT id, parent_id, name, size, received, encrypted, overwrite, mtime, created_at, target FROM uploads WHERE `+where+` ORDER BY name COLLATE NOCASE`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1238,7 +1309,7 @@ func (s *Store) UploadsIn(parent int64) ([]*Upload, error) {
 	out := []*Upload{}
 	for rows.Next() {
 		var u Upload
-		if err := rows.Scan(&u.ID, &u.ParentID, &u.Name, &u.Size, &u.Received, &u.Encrypted, &u.Overwrite, &u.MTime, &u.CreatedAt); err != nil {
+		if err := rows.Scan(&u.ID, &u.ParentID, &u.Name, &u.Size, &u.Received, &u.Encrypted, &u.Overwrite, &u.MTime, &u.CreatedAt, &u.Target); err != nil {
 			return nil, err
 		}
 		out = append(out, &u)

@@ -1,9 +1,11 @@
 <script>
   import { api, copyText, formatDate } from './api.js'
   import Icon from './Icon.svelte'
+  import { makeId } from './places.js'
   import ShareEdit from './ShareEdit.svelte'
+  import { remoteById } from './storages.svelte.js'
 
-  let { version, onerror } = $props()
+  let { version, onerror, onreveal } = $props()
   let shares = $state(null)
   let editing = $state(null)
 
@@ -42,6 +44,10 @@
     }
   }
 
+  const parentOf = (path) => path.slice(0, path.lastIndexOf('/')) || '/'
+  const folderOf = (s) => (s.remote ? [remoteById(s.remote)?.name ?? 'Speicher', ...parentOf(s.path).split('/').filter(Boolean)] : ['Telegram', ...(s.folder ?? [])]).join(' › ')
+  const placeOf = (s) => (s.remote ? { folderId: makeId(s.remote, parentOf(s.path)), nodeId: makeId(s.remote, s.path) } : s)
+  const guards = (s) => [s.hasPassword && 'Kennwort', s.captcha && 'Bot-Schutz'].filter(Boolean).join(', ') || '–'
   const link = (token) => `${location.origin}/s/${token}`
 </script>
 
@@ -50,19 +56,26 @@
 {:else if shares}
   <div class="wrap">
     <table>
-      <thead><tr><th>Name</th><th>Status</th><th>Läuft ab</th><th>Downloads</th><th>Kennwort</th><th></th></tr></thead>
+      <thead><tr><th>Name</th><th>Speicherort</th><th>Status</th><th>Läuft ab</th><th>Downloads</th><th>Schutz</th><th></th></tr></thead>
       <tbody>
         {#each shares as share (share.token)}
           <tr>
-            <td class="n">{share.name}</td>
+            <td class="n" title={share.name}>{share.name}</td>
+            <td class="p">
+              {#if share.folderId || share.remote}
+                <button class="place" title="{folderOf(share)} öffnen und {share.isDir ? 'Ordner' : 'Datei'} markieren" onclick={() => onreveal(placeOf(share))}><Icon name="folder" size={16} /><span>{folderOf(share)}</span></button>
+              {:else}
+                –
+              {/if}
+            </td>
             <td><span class="state" class:off={share.trashed || expired(share)}>{share.trashed ? 'Datei im Papierkorb' : expired(share) ? 'Abgelaufen' : 'Aktiv'}</span></td>
             <td>{share.expiresAt ? formatDate(share.expiresAt) : 'Nie'}</td>
             <td>{share.downloads}{share.maxDownloads ? ` / ${share.maxDownloads}` : ''}</td>
-            <td>{share.hasPassword ? 'Ja' : 'Nein'}</td>
+            <td>{guards(share)}</td>
             <td class="a">
               <button class="icon" title="Link kopieren" aria-label="Link kopieren" onclick={() => copy(share.token)}><Icon name={copied === share.token ? 'check' : 'copy'} size={17} /></button>
-              {#if !share.trashed}<button class="secondary end" onclick={() => (editing = share)}>Bearbeiten</button>{/if}
-              <button class="secondary end" onclick={() => remove(share.token)}>Freigabe beenden</button>
+              {#if !share.trashed}<button class="icon" title="Bearbeiten" aria-label="Bearbeiten" onclick={() => (editing = share)}><Icon name="rename" size={17} /></button>{/if}
+              <button class="secondary end" title="Freigabe beenden" onclick={() => remove(share.token)}>Beenden</button>
             </td>
           </tr>
         {/each}
@@ -90,12 +103,13 @@
   }
   table {
     width: 100%;
+    min-width: 700px;
     border-collapse: separate;
     border-spacing: 0;
   }
   th {
     height: 38px;
-    padding: 0 12px;
+    padding: 0 10px;
     background: var(--surface-2);
     border-bottom: 1px solid var(--line-strong);
     text-align: left;
@@ -115,14 +129,46 @@
   }
   td {
     height: 50px;
-    padding: 0 12px;
+    padding: 0 10px;
     border-bottom: 1px solid var(--line);
   }
+  /* Names and places share what the other columns leave. */
+  .n,
+  .p {
+    max-width: 0;
+  }
+  td:not(.n, .p) {
+    width: 1px;
+  }
   .n {
-    max-width: 320px;
     overflow: hidden;
     text-overflow: ellipsis;
     font-weight: 600;
+  }
+  .place {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    max-width: 100%;
+    height: 34px;
+    padding: 0 8px;
+    margin-left: -8px;
+    border: 0;
+    border-radius: var(--radius-s);
+    background: none;
+    color: var(--accent);
+    font: inherit;
+    cursor: pointer;
+  }
+  .place :global(svg) {
+    flex: none;
+  }
+  .place span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .place:hover span {
+    text-decoration: underline;
   }
   .state {
     display: inline-block;
@@ -152,7 +198,8 @@
     td {
       height: 58px;
     }
-    .end {
+    .end,
+    .place {
       height: 44px;
     }
   }

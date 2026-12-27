@@ -7,7 +7,9 @@ export class ApiError extends Error {
   }
 }
 
-export async function api(path, { method = 'GET', body, headers, raw } = {}) {
+// request returns the answer as text, for callers that compare it with the last
+// one before they parse it.
+export async function request(path, { method = 'GET', body, headers, raw, signal } = {}) {
   const res = await fetch('/api' + path, {
     method,
     headers: {
@@ -16,21 +18,26 @@ export async function api(path, { method = 'GET', body, headers, raw } = {}) {
       ...headers,
     },
     body: raw ? body : body !== undefined ? JSON.stringify(body) : undefined,
+    signal,
   })
   const text = await res.text()
-  let data = null
-  try {
-    data = text ? JSON.parse(text) : null
-  } catch {
-    data = null
-  }
   if (!res.ok) {
-    const err = new ApiError(data?.error ?? `Fehler ${res.status}`, res.status)
+    const err = new ApiError(parse(text)?.error ?? `Fehler ${res.status}`, res.status)
     err.headers = res.headers
     throw err
   }
-  return data
+  return text
 }
+
+function parse(text) {
+  try {
+    return text ? JSON.parse(text) : null
+  } catch {
+    return null
+  }
+}
+
+export const api = async (path, options) => parse(await request(path, options))
 
 export const post = (path, body = {}) => api(path, { method: 'POST', body })
 
@@ -69,6 +76,9 @@ export async function copyText(text) {
   if (!ok) throw new Error('Kopieren nicht möglich')
 }
 
+const sizeFormat = new Intl.NumberFormat('de-DE', { maximumFractionDigits: 1 })
+const dateFormat = new Intl.DateTimeFormat('de-DE', { dateStyle: 'short', timeStyle: 'short' })
+
 export function formatSize(n) {
   if (n === undefined || n === null) return ''
   const units = ['B', 'KB', 'MB', 'GB', 'TB']
@@ -78,12 +88,12 @@ export function formatSize(n) {
     v /= 1024
     i++
   }
-  return `${i === 0 ? v : v.toLocaleString('de-DE', { maximumFractionDigits: 1 })} ${units[i]}`
+  return `${i === 0 ? v : sizeFormat.format(v)} ${units[i]}`
 }
 
 export function formatDate(unix) {
   if (!unix) return ''
-  return new Date(unix * 1000).toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' })
+  return dateFormat.format(unix * 1000)
 }
 
 const KINDS = [
@@ -97,7 +107,7 @@ const KINDS = [
 ]
 
 export function kindOf(node) {
-  if (node.isDir) return 'folder'
+  if (node.isDir) return node.kind ?? 'folder'
   return KINDS.find(([, re]) => re.test(node.name))?.[0] ?? 'file'
 }
 

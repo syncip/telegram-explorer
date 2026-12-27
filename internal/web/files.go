@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,6 +22,7 @@ import (
 
 	"telegram-explorer/internal/auth"
 	"telegram-explorer/internal/files"
+	"telegram-explorer/internal/remote"
 	"telegram-explorer/internal/store"
 	"telegram-explorer/internal/thumbs"
 )
@@ -81,6 +83,45 @@ func (s *Server) children(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	s.marked(list...)
+	return writeJSON(w, list)
+}
+
+// folder answers everything a client needs to show a folder at once.
+func (s *Server) folder(w http.ResponseWriter, r *http.Request) error {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return err
+	}
+	chain, err := s.Engine.Store.Path(id)
+	if err != nil {
+		return err
+	}
+	n := chain[len(chain)-1]
+	if !n.IsDir {
+		return badRequest("ist kein Ordner")
+	}
+	encrypt, err := s.Engine.Store.EncryptByDefault(id)
+	if err != nil {
+		return err
+	}
+	list, err := s.Engine.Store.List(id)
+	if err != nil {
+		return err
+	}
+	s.marked(list...)
+	uploads, err := s.Engine.Store.UploadsIn(id)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, map[string]any{"node": n, "path": chain, "encryptDefault": encrypt, "children": list, "uploads": uploadList(uploads)})
+}
+
+// folders returns the whole tree of folders in one go.
+func (s *Server) folders(w http.ResponseWriter, r *http.Request) error {
+	list, err := s.Engine.Store.Folders()
+	if err != nil {
+		return err
+	}
 	return writeJSON(w, list)
 }
 
@@ -152,7 +193,7 @@ func (s *Server) move(w http.ResponseWriter, r *http.Request) error {
 		IDs    []int64
 		Target int64
 	}
-	if err := readJSON(r, &in); err != nil {
+	if err := readBulk(r, &in); err != nil {
 		return err
 	}
 	for _, id := range in.IDs {
@@ -169,7 +210,7 @@ func (s *Server) move(w http.ResponseWriter, r *http.Request) error {
 
 func (s *Server) deleteNodes(w http.ResponseWriter, r *http.Request) error {
 	var in struct{ IDs []int64 }
-	if err := readJSON(r, &in); err != nil {
+	if err := readBulk(r, &in); err != nil {
 		return err
 	}
 	for _, id := range in.IDs {
@@ -190,7 +231,7 @@ func (s *Server) trash(w http.ResponseWriter, r *http.Request) error {
 
 func (s *Server) restore(w http.ResponseWriter, r *http.Request) error {
 	var in struct{ IDs []int64 }
-	if err := readJSON(r, &in); err != nil {
+	if err := readBulk(r, &in); err != nil {
 		return err
 	}
 	for _, id := range in.IDs {
@@ -203,7 +244,7 @@ func (s *Server) restore(w http.ResponseWriter, r *http.Request) error {
 
 func (s *Server) purge(w http.ResponseWriter, r *http.Request) error {
 	var in struct{ IDs []int64 }
-	if err := readJSON(r, &in); err != nil {
+	if err := readBulk(r, &in); err != nil {
 		return err
 	}
 	for _, id := range in.IDs {
@@ -226,7 +267,7 @@ func (s *Server) startVerify(w http.ResponseWriter, r *http.Request) error {
 		IDs  []int64
 		Deep bool
 	}
-	if err := readJSON(r, &in); err != nil {
+	if err := readBulk(r, &in); err != nil {
 		return err
 	}
 	added, err := s.Engine.EnqueueVerify(in.IDs, in.Deep)
@@ -335,27 +376,7 @@ func (s *Server) serveFile(w http.ResponseWriter, r *http.Request, n *store.Node
 		return err
 	}
 	defer reader.Close()
-	h := w.Header()
-	h.Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; sandbox")
-	switch {
-	case n.Mime == "application/pdf":
-		h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
-	case strings.HasPrefix(n.Mime, "video/"), strings.HasPrefix(n.Mime, "audio/"):
-		// The browser's own player does not load inside a sandbox.
-		h.Set("Content-Security-Policy", "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'")
-	}
-	disposition := "attachment"
-	if inline && inlineAllowed(n.Mime) {
-		disposition = "inline"
-		h.Set("Content-Type", n.Mime)
-	} else {
-		h.Set("Content-Type", "application/octet-stream")
-	}
-	h.Set("Content-Disposition", mime.FormatMediaType(disposition, map[string]string{"filename": n.Name}))
-	if n.SHA256 != "" {
-		h.Set("ETag", `"`+n.SHA256+`"`)
-	}
-	http.ServeContent(w, r, "", time.Unix(n.MTime, 0), reader)
+	serveContent(w, r, served{name: n.Name, mime: n.Mime, etag: n.SHA256, mtime: n.MTime}, reader, inline)
 	return nil
 }
 
@@ -375,8 +396,19 @@ func (s *Server) content(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (s *Server) zipDownload(w http.ResponseWriter, r *http.Request) error {
-	entries := map[string]*store.Node{}
-	for _, raw := range strings.Split(r.URL.Query().Get("ids"), ",") {
+	entries := map[string]zipItem{}
+	list := r.URL.Query().Get("ids")
+	if ticket := r.URL.Query().Get("ticket"); ticket != "" {
+		pick, err := s.picked(ticket)
+		if err != nil {
+			return err
+		}
+		if pick.remote != 0 {
+			return s.sendRemoteZip(w, r, pick.remote, pick.paths)
+		}
+		list = pick.ids
+	}
+	for _, raw := range strings.Split(list, ",") {
 		id, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil {
 			return badRequest("ungültige ID")
@@ -389,14 +421,77 @@ func (s *Server) zipDownload(w http.ResponseWriter, r *http.Request) error {
 	return s.writeZip(w, r, "Telegram Explorer.zip", entries)
 }
 
-func (s *Server) collect(id int64, entries map[string]*store.Node) error {
+// pick is a selection for an archive that is too long for an address.
+type pick struct {
+	ids     string
+	remote  int64
+	paths   []string
+	expires time.Time
+}
+
+const pickTTL = 5 * time.Minute
+
+func (s *Server) pickForZip(w http.ResponseWriter, r *http.Request) error {
+	var in struct {
+		IDs    []int64
+		Remote int64
+		Paths  []string
+	}
+	if err := readBulk(r, &in); err != nil {
+		return err
+	}
+	p := pick{remote: in.Remote, expires: time.Now().Add(pickTTL)}
+	if in.Remote != 0 {
+		paths, err := cleanPaths(in.Paths)
+		if err != nil {
+			return err
+		}
+		p.paths = paths
+	} else {
+		ids := make([]string, len(in.IDs))
+		for i, id := range in.IDs {
+			ids[i] = strconv.FormatInt(id, 10)
+		}
+		p.ids = strings.Join(ids, ",")
+	}
+	s.picks.Range(func(k, v any) bool {
+		if time.Now().After(v.(pick).expires) {
+			s.picks.Delete(k)
+		}
+		return true
+	})
+	ticket := auth.Token(18)
+	s.picks.Store(ticket, p)
+	return writeJSON(w, map[string]string{"ticket": ticket})
+}
+
+func (s *Server) picked(ticket string) (pick, error) {
+	v, ok := s.picks.Load(ticket)
+	if !ok || time.Now().After(v.(pick).expires) {
+		return pick{}, httpError{http.StatusGone, "Die Auswahl ist abgelaufen, bitte noch einmal herunterladen."}
+	}
+	return v.(pick), nil
+}
+
+// zipItem is a file of an archive.
+type zipItem struct {
+	name  string
+	mtime int64
+	open  func(ctx context.Context) (io.ReadCloser, error)
+}
+
+func (s *Server) nodeItem(n *store.Node) zipItem {
+	return zipItem{n.Name, n.MTime, func(ctx context.Context) (io.ReadCloser, error) { return s.Engine.Open(ctx, n) }}
+}
+
+func (s *Server) collect(id int64, entries map[string]zipItem) error {
 	n, err := s.Engine.Store.Get(id)
 	if err != nil {
 		return err
 	}
 	// A search lists entries of different folders, so names can repeat.
 	if !n.IsDir {
-		entries[freeName(n.Name, false, entries)] = n
+		entries[freeName(n.Name, false, entries)] = s.nodeItem(n)
 		return nil
 	}
 	prefix := n.Name
@@ -408,13 +503,13 @@ func (s *Server) collect(id int64, entries map[string]*store.Node) error {
 		return err
 	}
 	for k, v := range sub {
-		entries[k] = v
+		entries[k] = s.nodeItem(v)
 	}
 	return nil
 }
 
 // freeName numbers a top-level name that the archive already has.
-func freeName(name string, dir bool, entries map[string]*store.Node) string {
+func freeName(name string, dir bool, entries map[string]zipItem) string {
 	taken := func(name string) bool {
 		for k := range entries {
 			if strings.EqualFold(k, name) || len(k) > len(name) && k[len(name)] == '/' && strings.EqualFold(k[:len(name)], name) {
@@ -436,7 +531,7 @@ func freeName(name string, dir bool, entries map[string]*store.Node) string {
 
 // writeZip streams without compression: most large files do not compress, and a
 // stream needs no space on the server.
-func (s *Server) writeZip(w http.ResponseWriter, r *http.Request, name string, entries map[string]*store.Node) error {
+func (s *Server) writeZip(w http.ResponseWriter, r *http.Request, name string, entries map[string]zipItem) error {
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
 	if r.Method == http.MethodHead {
@@ -450,13 +545,13 @@ func (s *Server) writeZip(w http.ResponseWriter, r *http.Request, name string, e
 	sort.Strings(names)
 	for _, rel := range names {
 		n := entries[rel]
-		fw, err := zw.CreateHeader(&zip.FileHeader{Name: rel, Method: zip.Store, Modified: time.Unix(n.MTime, 0)})
+		fw, err := zw.CreateHeader(&zip.FileHeader{Name: rel, Method: zip.Store, Modified: time.Unix(n.mtime, 0)})
 		if err != nil {
 			return nil
 		}
-		if err := s.copyNode(r.Context(), fw, n); err != nil {
+		if err := copyItem(r.Context(), fw, n); err != nil {
 			if !errors.Is(err, context.Canceled) {
-				s.Engine.Store.Log(store.LevelError, store.KindDownload, "ZIP abgebrochen bei „%s“: %v", n.Name, err)
+				s.Engine.Store.Log(store.LevelError, store.KindDownload, "ZIP abgebrochen bei „%s“: %v", n.name, err)
 			}
 			// Headers are gone; aborting is the only way to signal the failure,
 			// and without the central directory the archive is visibly invalid.
@@ -466,8 +561,8 @@ func (s *Server) writeZip(w http.ResponseWriter, r *http.Request, name string, e
 	return zw.Close()
 }
 
-func (s *Server) copyNode(ctx context.Context, w io.Writer, n *store.Node) error {
-	reader, err := s.Engine.Open(ctx, n)
+func copyItem(ctx context.Context, w io.Writer, n zipItem) error {
+	reader, err := n.open(ctx)
 	if err != nil {
 		return err
 	}
@@ -483,6 +578,8 @@ type uploadRequest struct {
 	Encrypted *bool
 	Overwrite bool
 	MTime     int64
+	// Target is a folder on another storage, instead of ParentID.
+	Target string
 }
 
 func (s *Server) createUpload(w http.ResponseWriter, r *http.Request) error {
@@ -495,6 +592,12 @@ func (s *Server) createUpload(w http.ResponseWriter, r *http.Request) error {
 	}
 	if in.Size < 0 {
 		return badRequest("ungültige Größe")
+	}
+	if in.Target != "" {
+		return s.createRemoteUpload(w, r, in)
+	}
+	if s.NoTelegram {
+		return badRequest(noTelegram)
 	}
 	parent, err := s.Engine.Store.Get(in.ParentID)
 	if err != nil {
@@ -521,6 +624,37 @@ func (s *Server) createUpload(w http.ResponseWriter, r *http.Request) error {
 	}
 	u := &store.Upload{ID: auth.Token(16), ParentID: in.ParentID, Name: in.Name, Size: in.Size,
 		Encrypted: encrypted, Overwrite: in.Overwrite, MTime: in.MTime}
+	return s.beginUpload(w, u)
+}
+
+// createRemoteUpload takes a file for another storage. It arrives here first,
+// so a slow or restarting server there does not hold up the browser.
+func (s *Server) createRemoteUpload(w http.ResponseWriter, r *http.Request, in uploadRequest) error {
+	ref, err := remote.ParseRef(in.Target)
+	if err != nil || ref.Remote == 0 {
+		return badRequest("ungültiges Ziel")
+	}
+	if err := s.Engine.CheckSpace(in.Size); err != nil {
+		return err
+	}
+	f, err := s.Remotes.FS(ref.Remote)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), callTimeout)
+	defer cancel()
+	existing, err := f.Stat(ctx, path.Join(ref.Path, in.Name))
+	if err == nil && (!in.Overwrite || existing.IsDir) {
+		return store.ErrExists
+	}
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return failed(err)
+	}
+	return s.beginUpload(w, &store.Upload{ID: auth.Token(16), ParentID: store.RootID, Target: ref.String(), Name: in.Name, Size: in.Size,
+		Overwrite: in.Overwrite, MTime: in.MTime})
+}
+
+func (s *Server) beginUpload(w http.ResponseWriter, u *store.Upload) error {
 	f, err := os.OpenFile(s.Engine.StagePath(u.ID), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
@@ -550,12 +684,19 @@ func (s *Server) folderUploads(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	return writeJSON(w, uploadList(list))
+}
+
+func uploadList(list []*store.Upload) []map[string]any {
 	out := make([]map[string]any, len(list))
 	for i, u := range list {
 		out[i] = map[string]any{"id": u.ID, "parentId": u.ParentID, "name": u.Name, "size": u.Size,
 			"received": u.Received, "encrypted": u.Encrypted, "mtime": u.MTime}
+		if u.Target != "" {
+			out[i]["parentId"] = u.Target
+		}
 	}
-	return writeJSON(w, out)
+	return out
 }
 
 func (s *Server) uploadChunk(w http.ResponseWriter, r *http.Request) error {
@@ -604,6 +745,9 @@ func (s *Server) uploadChunk(w http.ResponseWriter, r *http.Request) error {
 		return writeJSON(w, map[string]any{"received": offset + n})
 	}
 	f.Close()
+	if u.Target != "" {
+		return s.finishRemoteUpload(w, u)
+	}
 	node, err := s.Engine.Commit(u.ParentID, u.Name, s.Engine.StagePath(id), u.Encrypted, u.MTime, u.Overwrite)
 	if err != nil {
 		return err
@@ -615,6 +759,20 @@ func (s *Server) uploadChunk(w http.ResponseWriter, r *http.Request) error {
 	s.Engine.Store.DeleteUpload(id)
 	s.uploadLocks.Delete(id)
 	return writeJSON(w, map[string]any{"received": u.Size, "node": node})
+}
+
+func (s *Server) finishRemoteUpload(w http.ResponseWriter, u *store.Upload) error {
+	ref, err := remote.ParseRef(u.Target)
+	if err != nil {
+		return err
+	}
+	t, err := s.Remotes.SendUpload(s.Engine.StagePath(u.ID), ref, u.Name, u.Size, u.MTime, u.Overwrite)
+	if err != nil {
+		return err
+	}
+	s.Engine.Store.DeleteUpload(u.ID)
+	s.uploadLocks.Delete(u.ID)
+	return writeJSON(w, map[string]any{"received": u.Size, "transfer": t.ID})
 }
 
 func (s *Server) cancelUpload(w http.ResponseWriter, r *http.Request) error {
@@ -643,7 +801,10 @@ const maxShareMinutes = 100 * 365 * 24 * 60
 
 func (s *Server) createShare(w http.ResponseWriter, r *http.Request) error {
 	var in struct {
-		NodeID         int64
+		NodeID int64
+		// Ref names an entry on another storage instead.
+		Ref            string
+		Captcha        bool
 		Password       string
 		ExpiresMinutes int
 		MaxDownloads   int
@@ -651,17 +812,24 @@ func (s *Server) createShare(w http.ResponseWriter, r *http.Request) error {
 	if err := readJSON(r, &in); err != nil {
 		return err
 	}
-	if in.NodeID == store.RootID {
-		return badRequest("der Stammordner kann nicht geteilt werden")
-	}
 	if in.ExpiresMinutes < 0 || in.ExpiresMinutes > maxShareMinutes || in.MaxDownloads < 0 {
 		return badRequest("ungültige Werte")
 	}
-	target, err := s.Engine.Store.Get(in.NodeID)
-	if err != nil {
-		return err
+	sh := &store.Share{Token: auth.Token(24), NodeID: in.NodeID, MaxDownloads: in.MaxDownloads, Captcha: in.Captcha}
+	if in.Ref != "" {
+		if err := s.shareRemote(r, sh, in.Ref); err != nil {
+			return err
+		}
+	} else {
+		if in.NodeID == store.RootID {
+			return badRequest("der Stammordner kann nicht geteilt werden")
+		}
+		target, err := s.Engine.Store.Get(in.NodeID)
+		if err != nil {
+			return err
+		}
+		sh.Name = target.Name
 	}
-	sh := &store.Share{Token: auth.Token(24), NodeID: in.NodeID, MaxDownloads: in.MaxDownloads}
 	if in.ExpiresMinutes > 0 {
 		sh.ExpiresAt = time.Now().Add(time.Duration(in.ExpiresMinutes) * time.Minute).Unix()
 	}
@@ -675,8 +843,32 @@ func (s *Server) createShare(w http.ResponseWriter, r *http.Request) error {
 	if err := s.Engine.Store.CreateShare(sh); err != nil {
 		return err
 	}
-	s.Engine.Store.Log(store.LevelInfo, store.KindShare, "Freigabe für „%s“ erstellt", target.Name)
+	s.Engine.Store.Log(store.LevelInfo, store.KindShare, "Freigabe für „%s“ erstellt", sh.Name)
 	return writeJSON(w, map[string]string{"token": sh.Token})
+}
+
+// shareRemote points a share at an entry of another storage.
+func (s *Server) shareRemote(r *http.Request, sh *store.Share, raw string) error {
+	ref, err := remote.ParseRef(raw)
+	if err != nil || ref.Remote == 0 {
+		return badRequest("ungültige Angabe")
+	}
+	if ref.Path == "/" {
+		return badRequest("ein ganzer Speicher kann nicht geteilt werden")
+	}
+	f, err := s.Remotes.FS(ref.Remote)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), callTimeout)
+	defer cancel()
+	e, err := f.Stat(ctx, ref.Path)
+	if err != nil {
+		return failed(err)
+	}
+	sh.NodeID, sh.RemoteID, sh.Path, sh.IsDir, sh.Name = 0, ref.Remote, ref.Path, e.IsDir, path.Base(ref.Path)
+	s.Remotes.Changed(ref.Remote)
+	return nil
 }
 
 // updateShare changes a link. Fields left out stay as they are, a lifetime
@@ -687,6 +879,7 @@ func (s *Server) updateShare(w http.ResponseWriter, r *http.Request) error {
 		ExpiresMinutes *int
 		MaxDownloads   *int
 		NewLink        bool
+		Captcha        *bool
 	}
 	if err := readJSON(r, &in); err != nil {
 		return err
@@ -718,6 +911,9 @@ func (s *Server) updateShare(w http.ResponseWriter, r *http.Request) error {
 				return err
 			}
 		}
+	}
+	if in.Captcha != nil {
+		sh.Captcha = *in.Captcha
 	}
 	if in.NewLink {
 		sh.Token = auth.Token(24)

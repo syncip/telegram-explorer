@@ -2,7 +2,7 @@
 // Without it (a proxy that buffers, an old browser) callers fall back to
 // polling: live() tells them whether the stream is working.
 
-const NAMES = ['state', 'files', 'stats', 'jobs', 'verify', 'ping', 'logout']
+const NAMES = ['state', 'files', 'stats', 'jobs', 'transfers', 'remotes', 'verify', 'ping', 'logout']
 const listeners = new Map()
 let source = null
 let wanted = false

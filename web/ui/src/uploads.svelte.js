@@ -1,5 +1,6 @@
 import { api, ApiError, post } from './api.js'
 import { clearFolderPaths, folderPath } from './native.js'
+import { fetchFolder, isRemote, makeFolder } from './places.js'
 
 const CHUNK = 8 << 20
 
@@ -7,6 +8,7 @@ let nextKey = 1
 const PARALLEL = 2
 const RETRY_LIMIT = 8
 
+// parentId of an item is the id of its folder, on whichever storage that is.
 export const uploads = $state({ items: [], onDone: null, resolveConflict: null })
 
 function resumeKey(item) {
@@ -59,7 +61,7 @@ async function sendChunks(item, id, start) {
       offset = res.received
       item.sent = offset
       item.error = ''
-      if (res.node) return res.node
+      if (res.node || res.transfer) return res
     } catch (err) {
       if (item.state === 'canceled') return
       // Network trouble is expected on large uploads: ask where the server
@@ -86,10 +88,9 @@ async function run(item) {
     }
     if (!id) {
       const body = {
-        parentId: item.parentId,
+        ...(isRemote(item.parentId) ? { target: item.parentId } : { parentId: item.parentId, encrypted: item.encrypted }),
         name: item.name,
         size: item.file.size,
-        encrypted: item.encrypted,
         overwrite: item.overwrite,
         mtime: Math.floor(item.file.lastModified / 1000),
       }
@@ -97,7 +98,7 @@ async function run(item) {
         id = (await post('/uploads', body)).id
       } catch (err) {
         if (!(err instanceof ApiError) || err.status !== 409) throw err
-        const choice = uploads.resolveConflict ? await uploads.resolveConflict(item.name) : 'skip'
+        const choice = uploads.resolveConflict ? await uploads.resolveConflict(item.name, item.parentId) : 'skip'
         if (choice !== 'replace') {
           item.state = 'skipped'
           return
@@ -113,12 +114,16 @@ async function run(item) {
     }
     item.id = id
     item.sent = start
-    const node = await sendChunks(item, id, start)
+    const stored = await sendChunks(item, id, start)
     storage((s) => s.removeItem(key))
-    if (item.state === 'canceled' || !node) return
-    item.nodeId = node.id
+    if (item.state === 'canceled' || !stored) return
+    if (stored.transfer) item.transferId = stored.transfer
+    else item.nodeId = stored.node.id
     item.state = 'server'
-    uploads.onDone?.()
+    // A small file can arrive before this page knows its number, then no event
+    // would ever tell.
+    if (stored.transfer) syncTransfers(await api('/transfers'))
+    else uploads.onDone?.(item.parentId)
   } catch (err) {
     // The chunk under way fails once the upload is gone, that is no error.
     if (item.state === 'canceled') return
@@ -151,6 +156,8 @@ export function enqueue(file, parentId, encrypted, name = file.name) {
     id: null,
     nodeId: null,
     job: null,
+    transferId: null,
+    transfer: null,
   })
   pump()
 }
@@ -179,19 +186,56 @@ export async function syncJobs(jobs) {
     }
   }
   const ids = new Set(jobs.map((j) => j.id))
-  for (const item of uploads.items.filter((i) => i.state === 'server' && !ids.has(i.nodeId))) {
+  for (const item of uploads.items.filter((i) => i.state === 'server' && i.nodeId && !ids.has(i.nodeId))) {
     // Not listed can also mean this list is older than the upload, so ask.
     try {
       const { node } = await api(`/nodes/${item.nodeId}`)
       if (node.state !== 'ready') continue
       item.state = 'finished'
       item.job = null
-      uploads.onDone?.()
+      uploads.onDone?.(item.parentId)
     } catch (err) {
       if (err.status === 404) item.state = 'canceled'
     }
   }
 }
+
+// Transfers between storages. The server only lists the ones that are not done,
+// so the ones that leave its list went through.
+let moving = $state.raw([])
+const given = new Set() // ids that were cancelled here
+
+export const transfers = () => moving
+
+export function syncTransfers(list) {
+  const ids = new Set(list.map((t) => t.id))
+  for (const t of moving) {
+    if (ids.has(t.id) || uploads.items.some((i) => i.transferId === t.id) || given.delete(t.id)) continue
+    uploads.items.push({ key: nextKey++, file: null, parentId: t.dst, name: t.name, size: t.total, sent: t.total, state: 'finished', error: '', transferId: t.id, transfer: null, from: t.src, moved: t.move })
+  }
+  for (const item of uploads.items) {
+    if (item.state !== 'server' || !item.transferId) continue
+    item.transfer = list.find((t) => t.id === item.transferId) ?? null
+    if (!item.transfer) {
+      item.state = given.delete(item.transferId) ? 'canceled' : 'finished'
+      uploads.onDone?.(item.parentId)
+    }
+  }
+  moving = list
+}
+
+export async function cancelTransfer(id) {
+  given.add(id)
+  try {
+    await api(`/transfers/${id}`, { method: 'DELETE' })
+  } catch (err) {
+    given.delete(id)
+    if (err.status !== 404) throw err
+  }
+  syncTransfers(await api('/transfers'))
+}
+
+export const retryTransfer = (id) => post(`/transfers/${id}/retry`)
 
 // resume continues an upload the server still holds. The browser cannot keep a
 // file across sessions, so the user has to pick it again.
@@ -221,11 +265,10 @@ export function clearFinished() {
 
 async function ensureFolder(parentId, name) {
   try {
-    return (await post(`/nodes/${parentId}/mkdir`, { name })).id
+    return (await makeFolder(parentId, name)).id
   } catch (err) {
     if (err.status !== 409) throw err
-    const list = await api(`/nodes/${parentId}/children`)
-    const existing = list.find((n) => n.name === name && n.isDir)
+    const existing = (await fetchFolder(parentId)).children.find((n) => n.name === name && n.isDir)
     if (!existing) throw err
     return existing.id
   }

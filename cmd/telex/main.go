@@ -25,6 +25,7 @@ import (
 	"telegram-explorer/internal/auth"
 	"telegram-explorer/internal/davd"
 	"telegram-explorer/internal/files"
+	"telegram-explorer/internal/remote"
 	"telegram-explorer/internal/sftpd"
 	"telegram-explorer/internal/store"
 	"telegram-explorer/internal/telegram"
@@ -108,6 +109,7 @@ func run() error {
 
 	var backend files.Backend
 	var tgClient *telegram.Client
+	noTelegram := false
 	engine, err := files.New(st, nil, dataDir)
 	if err != nil {
 		return err
@@ -116,7 +118,7 @@ func run() error {
 	case "telegram":
 		appID, err := strconv.Atoi(os.Getenv("TG_APP_ID"))
 		if err != nil || os.Getenv("TG_APP_HASH") == "" {
-			return errors.New("TG_APP_ID und TG_APP_HASH müssen gesetzt sein")
+			return errors.New("TG_APP_ID und TG_APP_HASH müssen gesetzt sein (ohne Telegram: STORAGE_BACKEND=none)")
 		}
 		tgClient = &telegram.Client{AppID: appID, AppHash: os.Getenv("TG_APP_HASH"), Store: st, Vault: engine.Vault,
 			Conns: envInt("TG_DOWNLOAD_CONNS", 1, 16), Reads: envInt("TG_DOWNLOAD_READS", 1, 32),
@@ -127,12 +129,16 @@ func run() error {
 		if backend, err = files.NewLocalBackend(filepath.Join(dataDir, "local-backend")); err != nil {
 			return err
 		}
+	case "none":
+		log.Print("Telegram ist abgeschaltet, Dateien liegen nur auf den verbundenen Speichern")
+		backend, noTelegram = files.NoBackend{}, true
 	default:
-		return errors.New("STORAGE_BACKEND muss telegram oder local sein")
+		return errors.New("STORAGE_BACKEND muss telegram, local oder none sein")
 	}
 	engine.Backend = backend
 
 	manager := auth.New(st)
+	remotes := remote.New(engine)
 	sftpServer := &sftpd.Server{Addr: env("SFTP_ADDR", ":2222"), Engine: engine, Auth: manager}
 	davServer := &davd.Server{Addr: env("WEBDAV_ADDR", ":8443"), Hosts: os.Getenv("WEBDAV_HOSTS"),
 		CertFile: os.Getenv("WEBDAV_CERT"), KeyFile: os.Getenv("WEBDAV_KEY"), Engine: engine, Auth: manager}
@@ -143,6 +149,10 @@ func run() error {
 			engine.Start(ctx)
 			if tgClient != nil {
 				go tgClient.Run(ctx)
+			}
+			remotes.Start(ctx)
+			if noTelegram {
+				return // the servers below only show the Telegram storage
 			}
 			go func() {
 				if err := sftpServer.Run(ctx); err != nil {
@@ -157,7 +167,7 @@ func run() error {
 		})
 	}
 
-	server := &web.Server{Engine: engine, Auth: manager, UI: webui.FS(), OnUnlock: onUnlock, OnSFTPChange: func() error { sftpServer.Kick(); return sftpServer.Sync() }, WebDAV: davServer,
+	server := &web.Server{Engine: engine, Remotes: remotes, NoTelegram: noTelegram, Auth: manager, UI: webui.FS(), OnUnlock: onUnlock, OnSFTPChange: func() error { sftpServer.Kick(); return sftpServer.Sync() }, WebDAV: davServer,
 		// A restore only happens before setup, so nothing has started yet that
 		// could outlive this run.
 		OnRestart: func() { restart.Store(true); cancel() },
@@ -173,6 +183,9 @@ func run() error {
 	if tgClient != nil {
 		server.Telegram = tgClient
 		server.Bots = tgClient
+	}
+	if noTelegram {
+		server.WebDAV, server.OnSFTPChange = nil, nil
 	}
 	if user, err := manager.User(); err != nil {
 		return err

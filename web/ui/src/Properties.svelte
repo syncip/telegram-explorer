@@ -1,18 +1,35 @@
 <script>
   import { api, formatDate, formatSize, post, ROOT, typeLabel } from './api.js'
   import Dialog from './Dialog.svelte'
+  import { folderSize, isRemote, split } from './places.js'
+  import { remoteById } from './storages.svelte.js'
 
   let { node, onclose, onchange } = $props()
 
   // The tree may still hold an older state of the folder, so ask for the policy.
   let policy = $state(node.policy)
+  const remote = isRemote(node.id)
+  let info = $state.raw(node)
   let saved = node.policy
   $effect(() => {
-    if (!node.isDir) return
+    if (!node.isDir || remote) return
     api(`/nodes/${node.id}`)
-      .then((info) => (policy = saved = info.node.policy))
+      .then((answer) => {
+        info = answer.node
+        policy = saved = answer.node.policy
+      })
       .catch(() => {})
   })
+  // Other storages do not know how large a folder is, so it is added up.
+  let size = $state.raw(null)
+  let sizeError = $state('')
+  $effect(() => {
+    if (!node.isDir || !remote) return
+    folderSize(node.id)
+      .then((sum) => (size = sum))
+      .catch((err) => (sizeError = err.message))
+  })
+  const count = (n, one, many) => `${n.toLocaleString('de-DE')} ${n === 1 ? one : many}`
   let result = $state('')
   let busy = $state(false)
 
@@ -21,7 +38,7 @@
   // Older versions stay in the trash until it is emptied.
   let versions = $state([])
   $effect(() => {
-    if (node.isDir || node.trashedAt) return
+    if (node.isDir || node.trashedAt || remote) return
     api(`/nodes/${node.id}/versions`)
       .then((list) => (versions = list))
       .catch(() => {})
@@ -68,10 +85,18 @@
 
 <Dialog title="Eigenschaften" {onclose}>
   <dl>
-    <dt>Name</dt><dd>{node.name || 'Dieser Speicher'}</dd>
+    <dt>Name</dt><dd>{node.name || 'Telegram'}</dd>
     <dt>Typ</dt><dd>{typeLabel(node)}</dd>
-    {#if node.isDir}
-      <dt>Inhalt</dt><dd>{node.fileCount ?? 0} Dateien, {formatSize(node.size)}</dd>
+    {#if remote}
+      <dt>Speicher</dt><dd>{remoteById(split(node.id).remote)?.name}</dd>
+      <dt>Pfad</dt><dd>{split(node.id).path}</dd>
+      {#if node.isDir}
+        <dt>Inhalt</dt><dd>{#if size}{size.complete ? '' : 'Mindestens '}{count(size.files, 'Datei', 'Dateien')}, {count(size.folders, 'Ordner', 'Ordner')}, {formatSize(size.size)}{:else}{sizeError || 'Wird gezählt …'}{/if}</dd>
+      {:else}
+        <dt>Größe</dt><dd>{formatSize(node.size)}</dd>
+      {/if}
+    {:else if node.isDir}
+      <dt>Inhalt</dt><dd>{count(info.fileCount ?? 0, 'Datei', 'Dateien')}, {formatSize(info.size ?? 0)}</dd>
     {:else}
       <dt>Größe</dt><dd>{formatSize(node.size)}</dd>
       <dt>Schutz</dt><dd>{node.encrypted ? 'Verschlüsselt' : 'Unverschlüsselt, in Telegram lesbar'}</dd>
@@ -80,10 +105,12 @@
       {#if node.md5}<dt>MD5</dt><dd class="hash">{node.md5}</dd>{/if}
       {#if node.sha256}<dt>SHA-256</dt><dd class="hash">{node.sha256}</dd>{/if}
     {/if}
-    <dt>Geändert</dt><dd>{formatDate(node.mtime)}</dd>
-    <dt>Erstellt</dt><dd>{formatDate(node.ctime)}</dd>
+    {#if info.mtime}<dt>Geändert</dt><dd>{formatDate(info.mtime)}</dd>{/if}
+    {#if info.ctime}<dt>Erstellt</dt><dd>{formatDate(info.ctime)}</dd>{/if}
   </dl>
-  {#if node.isDir}
+  {#if remote}
+    <!-- Checks, versions and encryption only exist at Telegram. -->
+  {:else if node.isDir}
     <label>
       Uploads in diesem Ordner
       <select bind:value={policy} onchange={savePolicy}>

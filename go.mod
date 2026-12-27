@@ -4,6 +4,7 @@ go 1.27.5
 
 require (
 	github.com/gotd/td v0.163.0
+	github.com/jlaffaye/ftp v0.2.4
 	github.com/pkg/sftp v1.13.13
 	golang.org/x/crypto v0.60.0
 	golang.org/x/image v0.48.0
