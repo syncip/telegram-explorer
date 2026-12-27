@@ -31,7 +31,7 @@ A self-hosted file manager with a Windows Explorer look that uses your own Teleg
 ## Features
 
 - **Explorer interface:** folder tree, list and grid view, drag and drop, cut and paste, context menus, search, preview, light and dark mode (following the system or chosen by hand), and a layout that works on phones.
-- **Previews and live updates:** photos and videos show a small preview in the grid (made on the server with ffmpeg, encrypted like the file itself), and changes from another browser, the Android app, SFTP or WebDAV appear right away without reloading.
+- **Previews and live updates:** photos and videos show a small preview in the list and the grid (made on the server with ffmpeg, encrypted like the file itself), and changes from another browser, the Android app, SFTP or WebDAV appear right away without reloading.
 - **Android app:** a native app with fingerprint lock, background uploads, sharing from other apps and downloads, see [Android app](#android-app).
 - **Large files:** files of any size are split into segments. Uploads resume after an interruption and failed transfers are retried. Each file shows whether it is on its way to the server, on its way to Telegram or finished.
 - **Optional encryption:** encrypted files are unreadable to Telegram. Unencrypted files stay normal documents you can download directly in Telegram.

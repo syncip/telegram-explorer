@@ -158,6 +158,8 @@
   const selection = $derived(sorted.filter((n) => selected.has(n.id)))
   const single = $derived(selection.length === 1 ? selection[0] : null)
   const canEdit = $derived(mode === 'files' || mode === 'search')
+  // With previews in the list all rows get taller, so that the names stay in line.
+  const hasThumbs = $derived(items.some((n) => n.thumb))
   const totalSize = $derived(selection.reduce((sum, n) => sum + n.size, 0))
 
   async function guard(fn) {
@@ -1065,7 +1067,7 @@
             {/if}
           </div>
         {:else if view === 'details'}
-          <table style="min-width:{tableWidth}px">
+          <table class:thumbs={hasThumbs} style="min-width:{tableWidth}px">
             <thead>
               <tr oncontextmenu={showColumnMenu}>
                 <th aria-sort={sort.key === 'name' ? (sort.dir > 0 ? 'ascending' : 'descending') : undefined}>{@render sortHead('name', 'Name')}</th>
@@ -1094,7 +1096,7 @@
                 >
                   <td class="c-name">
                     <div class="cell">
-                      <FileIcon {node} size={22} /><span class="label" title={node.name}>{node.name}</span>
+                      <span class="pic"><FileIcon {node} size={node.thumb ? 40 : 22} thumb /></span><span class="label" title={node.name}>{node.name}</span>
                       {#if node.shared}<i class="shared" title="Wird geteilt"><Icon name="link" size={15} /></i>{/if}
                     </div>
                   </td>
@@ -1107,7 +1109,7 @@
                 <tr class="tmp">
                   <td class="c-name" colspan={windowWidth < 760 ? shownColumns.length + 1 : 1}>
                     <div class="cell">
-                      <FileIcon node={{ name: row.name, isDir: false, encrypted: row.encrypted }} size={22} /><span class="label">{row.name}<span class="ext">.tmp</span></span>
+                      <span class="pic"><FileIcon node={{ name: row.name, isDir: false, encrypted: row.encrypted }} size={22} /></span><span class="label">{row.name}<span class="ext">.tmp</span></span>
                       {#if windowWidth < 760}{@render uploadActions(row)}{/if}
                     </div>
                   </td>
@@ -1762,6 +1764,17 @@
     align-items: center;
     gap: 12px;
     min-width: 0;
+  }
+  .pic {
+    display: flex;
+    flex: none;
+    justify-content: center;
+  }
+  .thumbs .pic {
+    width: 40px;
+  }
+  .thumbs td {
+    height: 52px;
   }
   .label {
     overflow: hidden;

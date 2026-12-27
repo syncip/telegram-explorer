@@ -273,13 +273,16 @@ func (m *Maker) render(ctx context.Context, n *store.Node, local string) ([]byte
 		return nil, ErrNone
 	}
 	input := local
+	readErr := func() error { return nil }
 	if input == "" {
 		src, err := m.Open(ctx, n)
 		if err != nil {
 			return nil, err
 		}
 		defer src.Close()
-		url, stop, err := serve(src, time.Unix(n.MTime, 0))
+		watched := &watchedSource{Source: src}
+		readErr = watched.failure
+		url, stop, err := serve(watched, time.Unix(n.MTime, 0))
 		if err != nil {
 			return nil, err
 		}
@@ -299,7 +302,35 @@ func (m *Maker) render(ctx context.Context, n *store.Node, local string) ([]byte
 			return nil, ctx.Err()
 		}
 	}
+	// Telegram failing for a moment does not mean that the file has no preview.
+	if err := readErr(); err != nil {
+		return nil, err
+	}
 	return nil, ErrNone
+}
+
+// watchedSource remembers whether reading the file failed. ffmpeg only sees a
+// broken connection then, which looks the same as a damaged video.
+type watchedSource struct {
+	Source
+	mu  sync.Mutex
+	err error
+}
+
+func (s *watchedSource) Read(p []byte) (int, error) {
+	n, err := s.Source.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		s.mu.Lock()
+		s.err = err
+		s.mu.Unlock()
+	}
+	return n, err
+}
+
+func (s *watchedSource) failure() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.err
 }
 
 func (m *Maker) readAll(ctx context.Context, n *store.Node, local string) ([]byte, error) {
