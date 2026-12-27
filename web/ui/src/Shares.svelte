@@ -3,7 +3,7 @@
   import Icon from './Icon.svelte'
   import ShareEdit from './ShareEdit.svelte'
 
-  let { version, onerror } = $props()
+  let { version, onerror, onreveal } = $props()
   let shares = $state(null)
   let editing = $state(null)
 
@@ -42,6 +42,7 @@
     }
   }
 
+  const folderOf = (s) => ['Dieser Speicher', ...(s.folder ?? [])].join(' › ')
   const link = (token) => `${location.origin}/s/${token}`
 </script>
 
@@ -50,11 +51,18 @@
 {:else if shares}
   <div class="wrap">
     <table>
-      <thead><tr><th>Name</th><th>Status</th><th>Läuft ab</th><th>Downloads</th><th>Kennwort</th><th></th></tr></thead>
+      <thead><tr><th>Name</th><th>Speicherort</th><th>Status</th><th>Läuft ab</th><th>Downloads</th><th>Kennwort</th><th></th></tr></thead>
       <tbody>
         {#each shares as share (share.token)}
           <tr>
-            <td class="n">{share.name}</td>
+            <td class="n" title={share.name}>{share.name}</td>
+            <td>
+              {#if share.folderId}
+                <button class="place" title="{folderOf(share)} öffnen und {share.isDir ? 'Ordner' : 'Datei'} markieren" onclick={() => onreveal(share)}><Icon name="folder" size={16} /><span>{folderOf(share)}</span></button>
+              {:else}
+                –
+              {/if}
+            </td>
             <td><span class="state" class:off={share.trashed || expired(share)}>{share.trashed ? 'Datei im Papierkorb' : expired(share) ? 'Abgelaufen' : 'Aktiv'}</span></td>
             <td>{share.expiresAt ? formatDate(share.expiresAt) : 'Nie'}</td>
             <td>{share.downloads}{share.maxDownloads ? ` / ${share.maxDownloads}` : ''}</td>
@@ -124,6 +132,31 @@
     text-overflow: ellipsis;
     font-weight: 600;
   }
+  .place {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    max-width: 360px;
+    height: 34px;
+    padding: 0 8px;
+    margin-left: -8px;
+    border: 0;
+    border-radius: var(--radius-s);
+    background: none;
+    color: var(--accent);
+    font: inherit;
+    cursor: pointer;
+  }
+  .place :global(svg) {
+    flex: none;
+  }
+  .place span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .place:hover span {
+    text-decoration: underline;
+  }
   .state {
     display: inline-block;
     padding: 1px 10px;
@@ -152,7 +185,8 @@
     td {
       height: 58px;
     }
-    .end {
+    .end,
+    .place {
       height: 44px;
     }
   }

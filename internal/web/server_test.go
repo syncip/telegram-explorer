@@ -15,6 +15,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -710,4 +712,43 @@ func TestSFTP(t *testing.T) {
 	if err != nil || n.Encrypted {
 		t.Fatalf("plain folder: %+v %v", n, err)
 	}
+}
+
+// The list of links says where each file is, so that the page can open it.
+func TestShareLocation(t *testing.T) {
+	e := newEnv(t)
+	e.setup()
+	mkdir := func(parent int64, name string) int64 {
+		var n struct{ ID int64 }
+		json.Unmarshal(e.must("POST", fmt.Sprintf("/api/nodes/%d/mkdir", parent), map[string]string{"name": name}), &n)
+		return n.ID
+	}
+	trip := mkdir(store.RootID, "Urlaub")
+	year := mkdir(trip, "2026")
+	top := e.upload(store.RootID, "oben.txt", []byte("oben"), true)
+	deep := e.upload(year, "unten.txt", []byte("unten"), true)
+	for _, id := range []int64{top, deep, trip} {
+		e.must("POST", "/api/shares", map[string]any{"nodeId": id})
+	}
+	type place struct {
+		NodeID, FolderID int64
+		Folder           []string
+		Trashed          bool
+	}
+	check := func(want ...place) {
+		t.Helper()
+		var list []place
+		json.Unmarshal(e.must("GET", "/api/shares", nil), &list)
+		for _, w := range want {
+			if !slices.ContainsFunc(list, func(p place) bool { return reflect.DeepEqual(p, w) }) {
+				t.Errorf("missing %+v in %+v", w, list)
+			}
+		}
+	}
+	check(place{NodeID: top, FolderID: store.RootID}, place{NodeID: trip, FolderID: store.RootID},
+		place{NodeID: deep, FolderID: year, Folder: []string{"Urlaub", "2026"}})
+
+	// A file in a deleted folder has no place to open.
+	e.must("POST", "/api/delete", map[string]any{"ids": []int64{trip}})
+	check(place{NodeID: top, FolderID: store.RootID}, place{NodeID: deep, Trashed: true})
 }

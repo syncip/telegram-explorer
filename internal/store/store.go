@@ -8,6 +8,7 @@ import (
 	"log"
 	"mime"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -273,6 +274,10 @@ type Share struct {
 	MaxDownloads int    `json:"maxDownloads"`
 	Downloads    int    `json:"downloads"`
 	CreatedAt    int64  `json:"createdAt"`
+	// FolderID is the folder that holds the file and Folder the names on the
+	// way there, without the root. Only Shares fills them in, for live files.
+	FolderID int64    `json:"folderId,omitempty"`
+	Folder   []string `json:"folder,omitempty"`
 }
 
 // Upload is an unfinished resumable web upload.
@@ -1152,8 +1157,16 @@ func (s *Store) Shares() ([]*Share, error) {
 	}
 	rows.Close()
 	for _, sh := range out {
-		n, err := s.Get(sh.NodeID)
-		sh.Trashed = err != nil || n.TrashedAt != 0 || !s.alive(n)
+		path, err := s.Path(sh.NodeID)
+		sh.Trashed = err != nil || slices.ContainsFunc(path, func(n *Node) bool { return n.TrashedAt != 0 })
+		if sh.Trashed || len(path) < 2 {
+			continue
+		}
+		folders := path[:len(path)-1]
+		sh.FolderID = folders[len(folders)-1].ID
+		for _, n := range folders[1:] {
+			sh.Folder = append(sh.Folder, n.Name)
+		}
 	}
 	return out, nil
 }

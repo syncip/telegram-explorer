@@ -1,5 +1,5 @@
 <script>
-  import { untrack } from 'svelte'
+  import { tick, untrack } from 'svelte'
   import { api, compareNames, editable, EDIT_LIMIT, formatDate, formatSize, kindOf, post, ROOT, stateLabel, typeLabel } from './api.js'
   import { addDropped, addFolderInput, cancel as cancelUpload, enqueue, resume, retry as retryUpload, syncJobs, uploads } from './uploads.svelte.js'
   import Dialog from './Dialog.svelte'
@@ -235,7 +235,17 @@
     currentId = id
     mode = 'files'
     leaveView()
-    load()
+    return load()
+  }
+
+  // Opens the folder of a shared file and marks the file there.
+  async function reveal({ folderId, nodeId }) {
+    const done = go(folderId)
+    selected = new Set([nodeId])
+    anchor = nodeId
+    await done
+    await tick()
+    document.getElementById(`item-${nodeId}`)?.scrollIntoView({ block: 'center' })
   }
 
   function goBack() {
@@ -1046,7 +1056,7 @@
     >
       <div class="scroll">
         {#if mode === 'shares'}
-          <Shares version={treeVersion} onerror={(m) => (error = m)} />
+          <Shares version={treeVersion} onreveal={reveal} onerror={(m) => (error = m)} />
         {:else if mode === 'logs'}
           <Logs version={treeVersion} onerror={(m) => (error = m)} />
         {:else if items.length === 0 && unfinishedRows.length === 0}
