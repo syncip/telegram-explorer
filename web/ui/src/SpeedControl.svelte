@@ -62,7 +62,7 @@
           {/if}
         </div>
       {/each}
-      <p>Eigene Werte unter Einstellungen → Speicher.</p>
+      <p>Eigene Werte unter Einstellungen → Telegram.</p>
     </div>
   {/if}
 </span>

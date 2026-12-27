@@ -31,7 +31,7 @@
     <i class="badge sync" title="Wird zu Telegram übertragen"></i>
   {:else if node.state === 'failed'}
     <i class="badge fail" title="Upload fehlgeschlagen"></i>
-  {:else if !node.isDir && !node.encrypted}
+  {:else if !node.isDir && node.encrypted === false}
     <i class="badge plain" title="Unverschlüsselt, in Telegram direkt lesbar"></i>
   {/if}
 </span>

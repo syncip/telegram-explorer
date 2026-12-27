@@ -6,7 +6,6 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
-	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -18,6 +17,7 @@ import (
 	"telegram-explorer/internal/auth"
 	"telegram-explorer/internal/davd"
 	"telegram-explorer/internal/files"
+	"telegram-explorer/internal/remote"
 	"telegram-explorer/internal/store"
 	"telegram-explorer/internal/telegram"
 	"telegram-explorer/internal/thumbs"
@@ -55,6 +55,10 @@ type Server struct {
 	OnSFTPChange func() error
 	// WebDAV is nil when the endpoint is not wired up, as in tests.
 	WebDAV *davd.Server
+	// Remotes are the storages next to Telegram.
+	Remotes *remote.Manager
+	// NoTelegram hides the Telegram storage for good.
+	NoTelegram bool
 	// Bots is nil with the local backend.
 	Bots HelperBots
 	// Thumbs makes previews of photos and videos; nil turns them off.
@@ -72,6 +76,8 @@ type Server struct {
 	uploadLocks sync.Map
 	grants      sync.Map // share password grant -> expiry
 	moves       sync.Map // move ticket -> expiry
+	captcha     captcha
+	picks       sync.Map // ticket -> pick
 }
 
 type httpError struct {
@@ -85,21 +91,9 @@ func badRequest(msg string) error { return httpError{http.StatusBadRequest, msg}
 
 type handler func(w http.ResponseWriter, r *http.Request) error
 
-func writeJSON(w http.ResponseWriter, v any) error {
-	w.Header().Set("Content-Type", "application/json")
-	return json.NewEncoder(w).Encode(v)
-}
-
-func readJSON(r *http.Request, v any) error {
-	if err := json.NewDecoder(io.LimitReader(r.Body, maxJSON)).Decode(v); err != nil {
-		return badRequest("ungültige Anfrage")
-	}
-	return nil
-}
-
 func (s *Server) wrap(h handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		err := h(w, r)
+		err := h(&apiWriter{ResponseWriter: w, gzip: acceptsGzip(r)}, r)
 		if err == nil {
 			return
 		}
@@ -122,6 +116,8 @@ func (s *Server) wrap(h handler) http.HandlerFunc {
 			code = http.StatusServiceUnavailable
 		case errors.Is(err, context.Canceled):
 			return
+		case remoteCode(err) != 0:
+			code = remoteCode(err)
 		default:
 			s.Engine.Store.Log(store.LevelError, store.KindSystem, "%s %s: %v", r.Method, r.URL.Path, err)
 		}
@@ -211,6 +207,9 @@ func (s *Server) open(h handler) http.HandlerFunc {
 func (s *Server) Handler() http.Handler {
 	s.Engine.OnPurge = func(ids []int64) { s.Thumbs.Remove(ids...) }
 	s.Engine.Editing = s
+	if s.Remotes == nil {
+		s.Remotes = remote.New(s.Engine)
+	}
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /api/state", s.wrap(s.state))
@@ -256,7 +255,30 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/delete", s.open(s.deleteNodes))
 	mux.HandleFunc("GET /api/search", s.open(s.search))
 	mux.HandleFunc("GET /api/zip", s.open(s.zipDownload))
+	mux.HandleFunc("POST /api/zip", s.open(s.pickForZip))
 	mux.HandleFunc("GET /api/jobs", s.open(s.jobs))
+
+	mux.HandleFunc("GET /api/folders", s.open(s.folders))
+	mux.HandleFunc("GET /api/nodes/{id}/folder", s.open(s.folder))
+
+	mux.HandleFunc("GET /api/remotes", s.open(s.listRemotes))
+	mux.HandleFunc("POST /api/remotes", s.open(s.addRemote))
+	mux.HandleFunc("PATCH /api/remotes/{id}", s.open(s.updateRemote))
+	mux.HandleFunc("DELETE /api/remotes/{id}", s.open(s.deleteRemote))
+	mux.HandleFunc("GET /api/remotes/{id}/folder", s.open(s.remoteFolder))
+	mux.HandleFunc("GET /api/remotes/{id}/content", s.open(s.remoteContent))
+	mux.HandleFunc("GET /api/remotes/{id}/search", s.open(s.remoteSearch))
+	mux.HandleFunc("GET /api/remotes/{id}/size", s.open(s.remoteSize))
+	mux.HandleFunc("GET /api/remotes/{id}/zip", s.open(s.remoteZip))
+	mux.HandleFunc("POST /api/remotes/{id}/mkdir", s.open(s.remoteMkdir))
+	mux.HandleFunc("POST /api/remotes/{id}/rename", s.open(s.remoteRename))
+	mux.HandleFunc("POST /api/remotes/{id}/move", s.open(s.remoteMove))
+	mux.HandleFunc("POST /api/remotes/{id}/delete", s.open(s.remoteDelete))
+	mux.HandleFunc("DELETE /api/remotes/{id}/shares", s.open(s.endRemoteShares))
+	mux.HandleFunc("GET /api/transfers", s.open(s.listTransfers))
+	mux.HandleFunc("POST /api/transfers", s.open(s.startTransfer))
+	mux.HandleFunc("DELETE /api/transfers/{id}", s.open(s.cancelTransfer))
+	mux.HandleFunc("POST /api/transfers/{id}/retry", s.open(s.retryTransfer))
 
 	mux.HandleFunc("GET /api/trash", s.open(s.trash))
 	mux.HandleFunc("POST /api/trash/restore", s.open(s.restore))
@@ -302,6 +324,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /s/{token}", s.sharePage)
 	mux.HandleFunc("POST /s/{token}", s.shareUnlock)
 	mux.HandleFunc("GET /s/{token}/dl", s.shareDownload)
+	mux.HandleFunc("POST /s/{token}/check", s.wrap(s.captchaStart))
+	mux.HandleFunc("POST /s/{token}/check/solve", s.wrap(s.captchaSolve))
+	mux.HandleFunc("POST /s/{token}/check/answer", s.wrap(s.captchaAnswer))
+	mux.HandleFunc("GET /captcha.js", s.captchaScript)
 
 	mux.Handle("/", static(s.UI))
 	return headers(mux)
@@ -335,13 +361,31 @@ func (s *Server) state(w http.ResponseWriter, r *http.Request) error {
 	if tok, _ := token(r); tok != "" && s.Auth.ValidSession(tok) {
 		out["loggedIn"] = true
 		out["username"] = user.Username
-		if s.Telegram != nil && s.Engine.Vault() != nil {
-			out["telegram"] = s.Telegram.Status()
-		} else if s.Telegram == nil {
-			out["telegram"] = telegram.Status{Step: telegram.StepReady, User: "Lokaler Testspeicher"}
+		if st, ok := s.telegramStatus(); ok {
+			out["telegram"] = st
 		}
 	}
 	return writeJSON(w, out)
+}
+
+// noTelegram tells clients that only connected storages exist.
+const noTelegram = "Telegram ist auf diesem Server abgeschaltet"
+
+// stepOff is the login step when the server runs without Telegram.
+const stepOff = "off"
+
+// telegramStatus returns the login state, or false while the vault that holds
+// the session is locked.
+func (s *Server) telegramStatus() (telegram.Status, bool) {
+	switch {
+	case s.NoTelegram:
+		return telegram.Status{Step: stepOff}, true
+	case s.Telegram == nil:
+		return telegram.Status{Step: telegram.StepReady, User: "Lokaler Testspeicher"}, true
+	case s.Engine.Vault() == nil:
+		return telegram.Status{}, false
+	}
+	return s.Telegram.Status(), true
 }
 
 func (s *Server) isSetupCode(code string) bool {

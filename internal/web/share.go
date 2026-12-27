@@ -1,12 +1,16 @@
 package web
 
 import (
+	"context"
+	"errors"
 	"html/template"
+	"math"
 	"net/http"
 	"strconv"
 	"time"
 
 	"telegram-explorer/internal/auth"
+	"telegram-explorer/internal/remote"
 	"telegram-explorer/internal/store"
 )
 
@@ -30,18 +34,41 @@ a.btn,button{display:block;width:100%;box-sizing:border-box;text-align:center;ba
 a.btn:hover,button:hover{background:var(--hover)}
 a.btn:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .err{color:var(--err)}
+a.alt,button.alt{background:transparent;color:var(--accent);margin-top:10px;border:1px solid var(--line)}
+a.alt:hover,button.alt:hover{background:var(--bg)}
+.box{display:flex;align-items:center;gap:14px;min-height:68px;padding:0 18px;background:var(--field);color:var(--text);border:1px solid var(--edge);border-radius:12px;text-align:left}
+.box:hover{background:var(--field);border-color:var(--accent)}
+.box i{flex:none;width:28px;height:28px;box-sizing:border-box;border:2px solid var(--edge);border-radius:7px;background:var(--card)}
+[data-state=busy] .box i,[data-state=ask] .box i{border-radius:50%;border-color:var(--accent) var(--line) var(--line);animation:turn .8s linear infinite}
+[data-state=ask] .box{display:none}
+[data-state=done] .box i{border-color:var(--accent);background:var(--accent)}
+@keyframes turn{to{transform:rotate(1turn)}}
+[data-check] form{margin:0}
+[data-check] img{display:block;width:100%;image-rendering:pixelated;border-radius:9px;margin-bottom:12px}
+[data-check] input{text-align:center;font-size:22px;letter-spacing:.35em}
+[role=status]{margin:12px 0 0;color:var(--err)}[role=status]:empty{display:none}
 </style></head><body><main>
 {{if .Gone}}<h1>Nicht verfügbar</h1><p>Diese Freigabe existiert nicht oder ist abgelaufen.</p>
 {{else if .Locked}}<h1>{{.Name}}</h1><p>Der Speicher ist gerade gesperrt. Bitte später erneut versuchen.</p>
 {{else if .NeedPassword}}<h1>{{.Name}}</h1><p>Diese Freigabe ist mit einem Kennwort geschützt.</p>
 {{if .Error}}<p class="err">{{.Error}}</p>{{end}}
 <form method="post"><input type="password" name="password" aria-label="Kennwort" placeholder="Kennwort" autofocus required><button>Weiter</button></form>
-{{else}}<h1>{{.Name}}</h1><p>{{if .IsDir}}Ordner, wird als ZIP geladen{{else}}{{.Size}}{{end}}</p><a class="btn" href="/s/{{.Token}}/dl">Herunterladen</a>{{end}}
+{{else if .Offline}}<h1>{{.Name}}</h1><p>Der Speicher mit dieser Datei ist gerade nicht erreichbar. Bitte später erneut versuchen.</p>
+{{else}}<h1>{{.Name}}</h1><p>{{if .IsDir}}Ordner, wird als ZIP geladen{{else}}{{.Size}}{{end}}</p>
+{{if .Check}}<div data-check>
+<button type="button" class="box"><i data-box></i><span data-label>Ich bin ein Mensch</span></button>
+<form hidden><p>Welche Ziffern bewegen sich im Bild?</p><img alt="Bewegtes Rauschen, in dem Ziffern zu erkennen sind">
+<input name="answer" inputmode="numeric" pattern="[0-9]*" autocomplete="off" aria-label="Ziffern aus dem Bild" required><button>Weiter</button><button type="button" class="alt" data-other>Anderes Bild</button></form>
+<p role="status"></p></div><noscript><p class="err">Für diese Prüfung muss JavaScript eingeschaltet sein.</p></noscript><script src="/captcha.js" defer></script>
+{{else}}<a class="btn" href="/s/{{.Token}}/dl">Herunterladen</a>{{if .View}}<a class="btn alt" href="/s/{{.Token}}/dl?inline=1">Ansehen</a>{{end}}{{end}}{{end}}
 </main></body></html>`))
 
 type shareView struct {
 	Gone, Locked, NeedPassword, IsDir bool
-	Name, Size, Token, Error          string
+	// Check asks whether the visitor is human, View offers to open the file in
+	// the browser, Offline means that its storage does not answer.
+	Check, View, Offline     bool
+	Name, Size, Token, Error string
 }
 
 func humanSize(n int64) string {
@@ -71,7 +98,11 @@ func (s *Server) activeShare(token string) (*store.Share, error) {
 func (s *Server) renderShare(w http.ResponseWriter, code int, v shareView) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+	csp := "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+	if v.Check {
+		csp += "; script-src 'self'; connect-src 'self'; worker-src 'self'; img-src data:"
+	}
+	w.Header().Set("Content-Security-Policy", csp)
 	w.WriteHeader(code)
 	sharePage.Execute(w, v)
 }
@@ -109,7 +140,7 @@ func (s *Server) sharePage(w http.ResponseWriter, r *http.Request) {
 // explain the ZIP. Limited links keep it too, because link previews in chat apps
 // would otherwise use up the downloads.
 func (s *Server) direct(r *http.Request, sh *store.Share) bool {
-	return !sh.IsDir && sh.MaxDownloads == 0 && s.Engine.Vault() != nil && s.granted(r, sh)
+	return !sh.IsDir && !sh.Captcha && sh.MaxDownloads == 0 && s.Engine.Vault() != nil && s.granted(r, sh)
 }
 
 func (s *Server) renderShareState(w http.ResponseWriter, r *http.Request, sh *store.Share, msg string) {
@@ -120,10 +151,37 @@ func (s *Server) renderShareState(w http.ResponseWriter, r *http.Request, sh *st
 		return
 	}
 	v.NeedPassword = !s.granted(r, sh)
-	if n, err := s.Engine.Store.Get(sh.NodeID); err == nil {
-		v.Size = humanSize(n.Size)
+	if !v.NeedPassword {
+		v.Check = !s.human(r, sh, false)
+		size, err := s.shareSize(r, sh)
+		if errors.Is(err, store.ErrNotFound) {
+			s.renderShare(w, http.StatusNotFound, shareView{Gone: true})
+			return
+		}
+		v.Offline = err != nil
+		v.Check = v.Check && !v.Offline
+		v.Size = humanSize(size)
+		v.View = sh.Captcha && sh.MaxDownloads == 0 && !sh.IsDir && inlineAllowed(store.MimeOf(sh.Name))
 	}
 	s.renderShare(w, http.StatusOK, v)
+}
+
+func (s *Server) shareSize(r *http.Request, sh *store.Share) (int64, error) {
+	if sh.RemoteID == 0 {
+		n, err := s.Engine.Store.Get(sh.NodeID)
+		if err != nil {
+			return 0, err
+		}
+		return n.Size, nil
+	}
+	f, err := s.Remotes.FS(sh.RemoteID)
+	if err != nil {
+		return 0, err
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), callTimeout)
+	defer cancel()
+	e, err := f.Stat(ctx, sh.Path)
+	return e.Size, err
 }
 
 func (s *Server) shareUnlock(w http.ResponseWriter, r *http.Request) {
@@ -171,11 +229,13 @@ func (s *Server) shareDownload(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		if !s.granted(r, sh) {
+		// Resumed and partial downloads belong to one that counted already.
+		start, _ := rangeStart(r.Header.Get("Range"), math.MaxInt64)
+		if !s.granted(r, sh) || !s.human(r, sh, r.Method == http.MethodGet && start == 0) {
 			http.Redirect(w, r, "/s/"+sh.Token, http.StatusSeeOther)
 			return nil
 		}
-		return s.sendShare(w, r, sh, false)
+		return s.sendShare(w, r, sh, r.URL.Query().Get("inline") == "1" && sh.MaxDownloads == 0)
 	})(w, r)
 }
 
@@ -183,9 +243,21 @@ func (s *Server) sendShare(w http.ResponseWriter, r *http.Request, sh *store.Sha
 	if s.Engine.Vault() == nil {
 		return httpError{http.StatusServiceUnavailable, "Speicher ist gesperrt"}
 	}
-	n, err := s.Engine.Store.Get(sh.NodeID)
+	var (
+		n     *store.Node
+		f     remote.FS
+		entry remote.Entry
+		err   error
+	)
+	if sh.RemoteID == 0 {
+		n, err = s.Engine.Store.Get(sh.NodeID)
+	} else if f, err = s.Remotes.FS(sh.RemoteID); err == nil {
+		ctx, cancel := context.WithTimeout(r.Context(), callTimeout)
+		entry, err = f.Stat(ctx, sh.Path)
+		cancel()
+	}
 	if err != nil {
-		return err
+		return failed(err)
 	}
 	// A range could read a file piece by piece without ever using up the
 	// limit, so limited links always serve the whole file.
@@ -201,12 +273,20 @@ func (s *Server) sendShare(w http.ResponseWriter, r *http.Request, sh *store.Sha
 			return store.ErrNotFound
 		}
 	}
-	s.logDownload(r, "über Freigabe geladen von "+s.clientIP(r), n.Name)
+	s.logDownload(r, "über Freigabe geladen von "+s.clientIP(r), sh.Name)
 	// Ending a share has to work, so nothing on the way may keep a copy.
 	w.Header().Set("Cache-Control", "no-store")
-	if n.IsDir {
-		entries, err := s.Engine.Store.Descendants(n.ID, n.Name+"/")
-		if err != nil {
+	entries := map[string]zipItem{}
+	switch {
+	case n == nil && !entry.IsDir:
+		return s.serveRemote(w, r, f, sh.Path, entry, inline)
+	case n == nil:
+		if err := s.remoteItems(r.Context(), f, []string{sh.Path}, entries); err != nil {
+			return err
+		}
+		return s.writeZip(w, r, sh.Name+".zip", entries)
+	case n.IsDir:
+		if err := s.collect(n.ID, entries); err != nil {
 			return err
 		}
 		return s.writeZip(w, r, n.Name+".zip", entries)

@@ -1,122 +1,98 @@
 <script>
   import { tick, untrack } from 'svelte'
-  import { api, compareNames, editable, EDIT_LIMIT, formatDate, formatSize, kindOf, post, ROOT, stateLabel, typeLabel } from './api.js'
-  import { addDropped, addFolderInput, cancel as cancelUpload, enqueue, resume, retry as retryUpload, syncJobs, uploads } from './uploads.svelte.js'
+  import { api, compareNames, editable, EDIT_LIMIT, formatDate, formatSize, kindOf, post, ROOT } from './api.js'
+  import { COLUMNS, labelOf, prefs, toggleColumn } from './columns.svelte.js'
   import Dialog from './Dialog.svelte'
-  import FileIcon from './FileIcon.svelte'
-  import { live, on } from './live.js'
+  import FileList from './FileList.svelte'
   import Icon from './Icon.svelte'
-  import Logs from './Logs.svelte'
-  import Preview from './Preview.svelte'
-  import Editor from './Editor.svelte'
-  import Properties from './Properties.svelte'
-  import Settings from './Settings.svelte'
-  import ShareDialog from './ShareDialog.svelte'
-  import Shares from './Shares.svelte'
+  import { live, on } from './live.js'
+  import Menu from './Menu.svelte'
+  import { isApp, onBack, onMessage, send as tellApp } from './native.js'
+  import { cachedFolder, contentUrl, downloadUrl, endShares, fetchFolder, isRemote, isRoot, KINDS, makeFolder, removeEntries, renameEntry, rootOf, search, send, split, storageOf } from './places.js'
+  import Sidebar from './Sidebar.svelte'
   import SpeedControl from './SpeedControl.svelte'
-  import TreeNode from './TreeNode.svelte'
+  import { loadRemotes, remoteById, remotes, remotesKnown, setRemotes } from './storages.svelte.js'
+  import { loadFolders, refreshStorage, reveal as revealInTree } from './tree.svelte.js'
   import UploadPanel from './UploadPanel.svelte'
-  import { isApp, onBack, onMessage, send } from './native.js'
+  import { addDropped, addFolderInput, cancel as cancelUpload, enqueue, resume, retry as retryUpload, syncJobs, syncTransfers, transfers, uploads } from './uploads.svelte.js'
 
-  let { app, onlogout } = $props()
+  // onconnect() leads to the login of Telegram.
+  let { app, onlogout, onconnect } = $props()
 
-  const COLUMNS = [
-    { key: 'mtime', label: 'Änderungsdatum', width: 150, value: (n) => (mode === 'trash' ? n.trashedAt : n.mtime), text: (n) => formatDate(mode === 'trash' ? n.trashedAt : n.mtime) },
-    { key: 'ctime', label: 'Erstellt', width: 150, value: (n) => n.ctime, text: (n) => formatDate(n.ctime) },
-    { key: 'type', label: 'Typ', width: 125, value: typeLabel, text: typeLabel },
-    { key: 'size', label: 'Größe', width: 95, right: true, value: (n) => n.size, text: (n) => formatSize(n.size) },
-    { key: 'enc', label: 'Verschlüsselung', width: 130, value: (n) => (n.isDir ? '' : n.encrypted ? 'a' : 'b'), text: (n) => (n.isDir ? '' : n.encrypted ? 'Verschlüsselt' : 'Unverschlüsselt') },
-    { key: 'share', label: 'Freigabe', width: 90, value: (n) => (n.shared ? 0 : 1), text: (n) => (n.shared ? 'Geteilt' : '') },
-    { key: 'state', label: 'Zustand', width: 180, value: stateLabel, text: stateLabel },
-    { key: 'files', label: 'Dateien', width: 80, right: true, value: (n) => n.fileCount ?? 0, text: (n) => (n.isDir ? String(n.fileCount ?? 0) : '') },
-    { key: 'segments', label: 'Segmente', width: 90, right: true, value: (n) => n.segments, text: (n) => String(n.segments) },
-    { key: 'md5', label: 'MD5', width: 290, mono: true, value: (n) => n.md5 ?? '', text: (n) => n.md5 ?? '' },
-    { key: 'sha256', label: 'SHA-256', width: 470, mono: true, value: (n) => n.sha256 ?? '', text: (n) => n.sha256 ?? '' },
-  ]
-  const DEFAULT_COLUMNS = ['mtime', 'type', 'size', 'enc', 'state']
-  const NAME_WIDTH = 220
-
-  function readColumns() {
+  // Parts that are not needed for the first view load right after it.
+  const PARTS = {
+    editor: () => import('./Editor.svelte'),
+    settings: () => import('./Settings.svelte'),
+    share: () => import('./ShareDialog.svelte'),
+    shares: () => import('./Shares.svelte'),
+    logs: () => import('./Logs.svelte'),
+    preview: () => import('./Preview.svelte'),
+    props: () => import('./Properties.svelte'),
+  }
+  let parts = $state.raw({})
+  async function need(name) {
+    if (parts[name]) return
     try {
-      const saved = JSON.parse(localStorage.getItem('telex-columns'))
-      if (Array.isArray(saved?.visible)) return { visible: saved.visible, widths: saved.widths ?? {} }
-    } catch {}
-    return { visible: DEFAULT_COLUMNS, widths: {} }
-  }
-
-  const columnLabel = (col) => (col.key === 'mtime' && mode === 'trash' ? 'Gelöscht am' : col.label)
-
-  let columnPrefs = $state(readColumns())
-  let windowWidth = $state(innerWidth)
-  let verify = $state(null)
-  let stats = $state(null)
-
-  function saveColumns() {
-    try {
-      localStorage.setItem('telex-columns', JSON.stringify(columnPrefs))
-    } catch {}
-  }
-
-  function toggleColumn(key) {
-    const on = columnPrefs.visible.includes(key)
-    columnPrefs.visible = on ? columnPrefs.visible.filter((k) => k !== key) : COLUMNS.map((c) => c.key).filter((k) => k === key || columnPrefs.visible.includes(k))
-    saveColumns()
-  }
-
-  const widthOf = (col) => columnPrefs.widths[col.key] ?? col.width
-  const shownColumns = $derived(windowWidth < 760 ? COLUMNS.filter((c) => c.key === 'size') : COLUMNS.filter((c) => columnPrefs.visible.includes(c.key)))
-  const tableWidth = $derived(shownColumns.reduce((sum, c) => sum + widthOf(c), NAME_WIDTH))
-
-  function startResize(e, col) {
-    e.preventDefault()
-    e.stopPropagation()
-    const startX = e.clientX
-    const startWidth = widthOf(col)
-    const move = (ev) => (columnPrefs.widths[col.key] = Math.max(50, startWidth + ev.clientX - startX))
-    const up = () => {
-      removeEventListener('pointermove', move)
-      removeEventListener('pointerup', up)
-      saveColumns()
+      const part = (await PARTS[name]()).default
+      parts = { ...parts, [name]: part }
+    } catch {
+      error = 'Ein Teil der Oberfläche konnte nicht geladen werden. Bitte die Seite neu laden.'
     }
-    addEventListener('pointermove', move)
-    addEventListener('pointerup', up)
   }
+  $effect(() => {
+    const load = async () => {
+      for (const name in PARTS) await need(name)
+    }
+    const later = window.requestIdleCallback ?? ((fn) => setTimeout(fn, 600))
+    const id = later(() => untrack(load))
+    return () => (window.cancelIdleCallback ?? clearTimeout)(id)
+  })
 
-  function showColumnMenu(e) {
-    const entries = COLUMNS.map((c) => ({ label: columnLabel(c), checked: () => columnPrefs.visible.includes(c.key), action: () => toggleColumn(c.key) }))
-    openMenu(e, entries, { title: 'Spalten', keep: true, id: 'columns' })
-  }
+  // The Telegram storage is missing when the server runs without it, and stays
+  // closed while nobody is logged in there.
+  const step = $derived(app.telegram?.step)
+  const hasTelegram = $derived(step !== 'off')
+  const telegramOut = $derived(['phone', 'code', 'password'].includes(step))
+  const storages = $derived([
+    ...(hasTelegram ? [{ id: 0, kind: 'telegram', name: 'Telegram', error: telegramOut ? 'Nicht angemeldet' : step === 'connecting' ? 'Verbindung wird aufgebaut' : '' }] : []),
+    ...remotes(),
+  ])
 
   let mode = $state('files') // files | search | trash | shares | logs
   let currentId = $state(ROOT)
-  let path = $state([])
-  let items = $state([])
-  let unfinished = $state([])
-  let resumeTarget = null
-  let selected = $state(new Set())
+  let path = $state.raw([])
+  let items = $state.raw([])
+  let unfinished = $state.raw([])
+  let selected = $state.raw(new Set())
   let anchor = $state(null)
-  let back = $state([])
-  let forward = $state([])
+  let back = $state.raw([])
+  let forward = $state.raw([])
   let view = $state(readView())
-  let sort = $state({ key: 'name', dir: 1 })
+  let sort = $state.raw({ key: 'name', dir: 1 })
   let query = $state('')
+  let partial = $state(false) // the search did not get through everything
   let encrypt = $state(true)
-  let clipboard = $state([])
-  let treeVersion = $state(0)
-  let menu = $state(null)
-  let modal = $state(null)
-  let conflict = $state(null) // apart from modal, an upload waits for the answer
-  let editing = $state(null) // the file open in the text editor
+  let clipboard = $state.raw({ ids: [], move: false })
+  let version = $state(0)
+  let verify = $state.raw(null)
+  let stats = $state.raw(null)
+  let menu = $state.raw(null)
+  let menuView = $state()
+  let modal = $state.raw(null)
+  let conflict = $state.raw(null) // apart from modal, an upload waits for the answer
+  let editing = $state.raw(null) // the file open in the text editor
   let editor = $state()
   let error = $state('')
   let dragging = $state(false)
   let navOpen = $state(false)
   let loaded = $state(false)
-  let jobs = $state([])
+  let slow = $state(false)
+  let list = $state()
+  let perRow = $state(1)
   let fileInput = $state()
   let resumeInput = $state()
   let folderInput = $state()
-  let rootNode = $state(null)
+  let resumeTarget = null
 
   function readView() {
     try {
@@ -133,14 +109,26 @@
     } catch {}
   }
 
+  const listed = $derived(mode === 'files' || mode === 'search' || mode === 'trash')
+  const here = $derived(mode === 'trash' ? 0 : storageOf(currentId))
+  const storage = $derived(storages.find((s) => s.id === storageOf(currentId)))
+  const home = $derived(hasTelegram && !telegramOut ? ROOT : remotes().length ? rootOf(remotes()[0].id) : null)
+  // Without any storage there is nothing to show but the way to add one.
+  const homeless = $derived(home === null && remotesKnown() && mode === 'files')
+
   const sorted = $derived.by(() => {
-    const value = COLUMNS.find((c) => c.key === sort.key)?.value ?? ((n) => n.name)
-    return [...items].sort((a, b) => {
-      if (a.isDir !== b.isDir) return a.isDir ? -1 : 1
-      const [x, y] = [value(a), value(b)]
-      const order = typeof x === 'string' && typeof y === 'string' ? compareNames(x, y) : x < y ? -1 : x > y ? 1 : 0
-      return order * sort.dir || compareNames(a.name, b.name)
-    })
+    const { key, dir } = sort
+    const value = COLUMNS.find((c) => c.key === key)?.value
+    const dirs = items.filter((n) => n.isDir)
+    const files = items.filter((n) => !n.isDir)
+    const byName = (a, b) => compareNames(a.name, b.name)
+    const order = value
+      ? (a, b) => {
+          const [x, y] = [value(a), value(b)]
+          return (typeof x === 'string' && typeof y === 'string' ? compareNames(x, y) : x < y ? -1 : x > y ? 1 : 0) * dir || byName(a, b)
+        }
+      : (a, b) => byName(a, b) * dir
+    return [...dirs.sort(order), ...files.sort(order)]
   })
 
   // Unfinished uploads: the ones running here, and the ones only the server
@@ -150,17 +138,16 @@
     const local = uploads.items.filter((i) => i.parentId === currentId && ['queued', 'running', 'error'].includes(i.state))
     const ids = new Set(local.map((i) => i.id))
     return [
-      ...local.map((item) => ({ key: `local-${item.key}`, name: item.name, size: item.file.size, received: item.sent, encrypted: item.encrypted, item })),
+      ...local.map((item) => ({ key: `local-${item.key}`, name: item.name, size: item.file.size, received: item.sent, item })),
       ...unfinished.filter((u) => u.parentId === currentId && !ids.has(u.id)).map((upload) => ({ ...upload, key: upload.id, upload })),
     ]
   })
 
-  const selection = $derived(sorted.filter((n) => selected.has(n.id)))
+  const selection = $derived(selected.size ? sorted.filter((n) => selected.has(n.id)) : [])
   const single = $derived(selection.length === 1 ? selection[0] : null)
   const canEdit = $derived(mode === 'files' || mode === 'search')
-  // With previews in the list all rows get taller, so that the names stay in line.
-  const hasThumbs = $derived(items.some((n) => n.thumb))
   const totalSize = $derived(selection.reduce((sum, n) => sum + n.size, 0))
+  const cutIds = $derived(clipboard.move ? new Set(clipboard.ids) : null)
 
   async function guard(fn) {
     try {
@@ -171,26 +158,50 @@
     }
   }
 
+  function showFolder(id, data) {
+    path = data.path
+    items = data.children
+    unfinished = data.uploads
+    revealInTree(data.path)
+    if (encryptFor !== id) {
+      encryptFor = id
+      encrypt = data.encryptDefault ?? false
+    }
+  }
+
   // Only the newest load counts, an older answer may arrive after it. Loads also
   // run in the background, so they leave messages of the user's own actions alone.
   let loads = 0
   let searchTimer
-  let loadFailed = false
+  let slowTimer
+  let searching = null
+  let loadFailed = $state(false)
+  let encryptFor = null // the toggle keeps its state while a folder stays open
   async function load() {
+    if (!listed) {
+      version++
+      return
+    }
     const run = ++loads
+    searching?.abort()
+    clearTimeout(slowTimer)
+    slowTimer = setTimeout(() => (slow = true), 250)
     try {
-      if (mode === 'trash' || mode === 'search') {
-        const list = await api(mode === 'trash' ? '/trash' : '/search?q=' + encodeURIComponent(query))
+      if (mode === 'trash') {
+        const trash = await api('/trash')
         if (run !== loads) return
-        items = list
-      } else if (mode === 'files') {
-        const [info, list, open] = await Promise.all([api(`/nodes/${currentId}`), api(`/nodes/${currentId}/children`), api(`/nodes/${currentId}/uploads`)])
+        items = trash
+      } else if (mode === 'search') {
+        searching = new AbortController()
+        const found = await search(currentId, query, searching.signal)
         if (run !== loads) return
-        path = info.path
-        items = list
-        unfinished = open
-        encrypt = info.encryptDefault
-        if (currentId === ROOT) rootNode = info.node
+        items = found.items
+        partial = !found.complete
+      } else {
+        const id = currentId
+        const data = await fetchFolder(id)
+        if (run !== loads) return
+        showFolder(id, data)
       }
       if (loadFailed) error = ''
       loadFailed = false
@@ -201,70 +212,127 @@
       error = err.message
       loadFailed = true
     }
+    clearTimeout(slowTimer)
+    slow = false
     loaded = true
-    const alive = new Set(items.map((n) => n.id))
-    selected = new Set([...selected].filter((id) => alive.has(id)))
-  }
-
-  // The tree needs its root even when the page opens on the shares or the log.
-  async function loadRoot() {
-    try {
-      rootNode = (await api(`/nodes/${ROOT}`)).node
-    } catch {}
+    if (selected.size) {
+      const alive = new Set(items.map((n) => n.id))
+      if ([...selected].some((id) => !alive.has(id))) selected = new Set([...selected].filter((id) => alive.has(id)))
+    }
   }
 
   function leaveView() {
     clearTimeout(searchTimer)
     query = ''
     error = ''
+    partial = false
     selected = new Set()
     anchor = null
     navOpen = false
   }
 
-  function go(id, remember = true) {
+  // Where every folder was scrolled to, for the way back.
+  const positions = new Map()
+
+  async function go(id, { remember = true, restore = false } = {}) {
+    if (!isRemote(id) && telegramOut) {
+      onconnect()
+      return
+    }
+    if (mode === 'files') positions.set(currentId, list?.scrollTop() ?? 0)
     if (remember && id !== currentId) {
       back = [...back, currentId]
       forward = []
     }
-    // Entries of another view must not show up as the content of this folder.
-    if (mode !== 'files') {
-      items = []
-      loaded = false
-    }
+    const known = cachedFolder(id)
+    const same = mode === 'files' && id === currentId
     currentId = id
     mode = 'files'
     leaveView()
-    return load()
-  }
-
-  // Opens the folder of a shared file and marks the file there.
-  async function reveal({ folderId, nodeId }) {
-    const done = go(folderId)
-    selected = new Set([nodeId])
-    anchor = nodeId
+    if (known) {
+      showFolder(id, known)
+      loaded = true
+    } else if (!same) {
+      // What the last folder held must not show up as the content of this one.
+      items = unfinished = []
+      loaded = false
+      if (isRemote(id)) path = pathOf(id)
+    }
+    const done = load()
+    if (same) return done
+    const y = restore ? (positions.get(id) ?? 0) : 0
+    if (known) {
+      await tick()
+      list?.scrollTo(y)
+      return done
+    }
     await done
     await tick()
-    document.getElementById(`item-${nodeId}`)?.scrollIntoView({ block: 'center' })
+    if (currentId === id) list?.scrollTo(y)
+  }
+
+  // pathOf names the folders above a remote path before the server answered.
+  function pathOf(id) {
+    const { remote, path: p } = split(id)
+    const out = [{ id: rootOf(remote), name: remoteById(remote)?.name ?? '' }]
+    let at = ''
+    for (const name of p.split('/').filter(Boolean)) {
+      at += '/' + name
+      out.push({ id: `r${remote}:${at}`, name })
+    }
+    return out
+  }
+
+  // Opens the folder of a file and marks the file there.
+  async function reveal({ folderId, nodeId }) {
+    await go(folderId)
+    selected = new Set([nodeId])
+    anchor = nodeId
+    await tick()
+    list?.show(sorted.findIndex((n) => n.id === nodeId), true)
   }
 
   function goBack() {
     if (mode !== 'files') {
-      go(currentId, false)
+      go(currentId, { remember: false, restore: true })
       return
     }
+    if (!back.length) return
     const id = back.at(-1)
     back = back.slice(0, -1)
     forward = [...forward, currentId]
-    go(id, false)
+    go(id, { remember: false, restore: true })
   }
 
   function goForward() {
+    if (mode !== 'files' || !forward.length) return
     const id = forward.at(-1)
     forward = forward.slice(0, -1)
     back = [...back, currentId]
-    go(id, false)
+    go(id, { remember: false, restore: true })
   }
+
+  function goUp() {
+    if (path.length > 1) go(path.at(-2).id)
+  }
+
+  // A storage that was removed takes its folders out of the history, too.
+  $effect(() => {
+    if (!remotesKnown()) return
+    const gone = (id) => isRemote(id) && !remoteById(storageOf(id))
+    const closed = gone(currentId) || (!isRemote(currentId) && (!hasTelegram || telegramOut))
+    untrack(() => {
+      if (back.some(gone)) back = back.filter((id) => !gone(id))
+      if (forward.some(gone)) forward = forward.filter((id) => !gone(id))
+      if (closed && home !== null) {
+        if (mode === 'files' || mode === 'search') go(home, { remember: false })
+        else currentId = home
+      } else if (closed) {
+        items = unfinished = []
+        path = []
+      }
+    })
+  })
 
   // The Android app's back button: close what is open, then walk back.
   $effect(() => onBack(handleBack))
@@ -276,7 +344,7 @@
     const off = onMessage((m) => {
       if (m.type === 'shared') sharedCount = m.count
     })
-    send({ type: 'explorer' })
+    tellApp({ type: 'explorer' })
     return off
   })
 
@@ -294,39 +362,16 @@
   }
 
   function handleBack() {
-    if (conflict) {
-      answerConflict('skip')
-      return true
-    }
-    if (editing) {
-      editor?.close()
-      return true
-    }
-    if (modal) {
+    if (conflict) answerConflict('skip')
+    else if (editing) editor?.close()
+    else if (modal) {
       if (!modal.busy) modal = null
-      return true
-    }
-    if (menu) {
-      menu = null
-      return true
-    }
-    if (navOpen) {
-      navOpen = false
-      return true
-    }
-    if (selected.size) {
-      selected = new Set()
-      return true
-    }
-    if (mode !== 'files') {
-      go(currentId, false)
-      return true
-    }
-    if (back.length) {
-      goBack()
-      return true
-    }
-    return false
+    } else if (menu) menu = null
+    else if (navOpen) navOpen = false
+    else if (selected.size) selected = new Set()
+    else if (mode !== 'files' || back.length) goBack()
+    else return false
+    return true
   }
 
   function pickFolderClick() {
@@ -334,14 +379,11 @@
     folderInput.click()
   }
 
-  function goUp() {
-    if (path.length > 1) go(path.at(-2).id)
-  }
-
   function setMode(next) {
+    if (mode === 'files') positions.set(currentId, list?.scrollTop() ?? 0)
+    if (PARTS[next]) need(next)
     mode = next
-    items = []
-    unfinished = []
+    items = unfinished = []
     loaded = false
     leaveView()
     load()
@@ -349,54 +391,73 @@
 
   function onSearch() {
     clearTimeout(searchTimer)
-    searchTimer = setTimeout(() => {
-      if (query.trim()) {
-        if (mode !== 'search') {
-          mode = 'search'
-          items = []
-          loaded = false
+    searchTimer = setTimeout(
+      () => {
+        if (query.trim()) {
+          if (mode !== 'search') {
+            if (mode === 'files') positions.set(currentId, list?.scrollTop() ?? 0)
+            mode = 'search'
+            items = []
+            loaded = false
+          }
+          selected = new Set()
+          load()
+        } else if (mode === 'search') {
+          go(currentId, { remember: false, restore: true })
         }
-        selected = new Set()
-        load()
-      } else if (mode === 'search') {
-        go(currentId, false)
-      }
-    }, 200)
+      },
+      // Other storages have no index, every search walks through their folders.
+      isRemote(currentId) ? 450 : 150,
+    )
   }
 
-  function refreshAll() {
-    treeVersion++
-    loadRoot()
-    return load()
+  async function refreshAll() {
+    if (hasTelegram) loadFolders().catch(() => {})
+    await load()
+    if (isRemote(currentId)) refreshStorage(storageOf(currentId))
+  }
+
+  async function show(type, node) {
+    await need(type)
+    modal = { type, node }
+  }
+
+  async function edit(node) {
+    await need('editor')
+    editing = node
+  }
+
+  async function openSettings(tab, start) {
+    navOpen = false
+    await need('settings')
+    modal = { type: 'settings', tab, start }
   }
 
   function open(node) {
     if (mode === 'trash') return
-    if (node.isDir) {
-      go(node.id)
-    } else if (editable(node) && node.size <= EDIT_LIMIT) {
-      editing = node
-    } else if (kindOf(node) === 'pdf') {
-      window.open(`/api/nodes/${node.id}/content?inline=1`, '_blank', 'noopener')
-    } else {
-      modal = { type: 'preview', node }
-    }
+    if (node.isDir) go(node.id)
+    else if (!node.remote && editable(node) && node.size <= EDIT_LIMIT) edit(node)
+    else if (kindOf(node) === 'pdf') window.open(contentUrl(node, true), '_blank', 'noopener')
+    else show('preview', node)
   }
 
-  function clickItem(e, node) {
+  function pick(e, node) {
     menu = null
+    if (!node) {
+      selected = new Set()
+      return
+    }
     if (e.pointerType === 'touch' && !e.ctrlKey && selected.size === 0) {
       open(node)
       return
     }
-    const from = sorted.findIndex((n) => n.id === anchor)
-    if (e.shiftKey && from >= 0) {
-      const to = sorted.findIndex((n) => n.id === node.id)
-      const [a, b] = from < to ? [from, to] : [to, from]
-      selected = new Set(sorted.slice(a, b + 1).map((n) => n.id))
+    const from = e.shiftKey ? sorted.findIndex((n) => n.id === anchor) : -1
+    if (from >= 0) {
+      const to = sorted.indexOf(node)
+      selected = new Set(sorted.slice(Math.min(from, to), Math.max(from, to) + 1).map((n) => n.id))
       return
     }
-    if (e.ctrlKey || e.metaKey) {
+    if (e.ctrlKey || e.metaKey || e.pointerType === 'touch') {
       const next = new Set(selected)
       next.has(node.id) ? next.delete(node.id) : next.add(node.id)
       selected = next
@@ -406,18 +467,16 @@
     anchor = node.id
   }
 
-  function sortBy(key) {
-    sort = { key, dir: sort.key === key ? -sort.dir : 1 }
-  }
+  const sortBy = (key) => (sort = { key, dir: sort.key === key ? -sort.dir : 1 })
 
-  function download(nodes = selection) {
+  async function download(nodes = selection) {
     if (nodes.length === 0) return
-    const a = document.createElement('a')
-    a.href = nodes.length === 1 && !nodes[0].isDir
-      ? `/api/nodes/${nodes[0].id}/content`
-      : `/api/zip?ids=${nodes.map((n) => n.id).join(',')}`
-    a.rel = 'noopener'
-    a.click()
+    await guard(async () => {
+      const a = document.createElement('a')
+      a.href = await downloadUrl(nodes)
+      a.rel = 'noopener'
+      a.click()
+    })
   }
 
   function ask(title, label, value, action) {
@@ -428,13 +487,13 @@
     ask('Neues Textdokument', 'Name', 'Notiz.md', async (name) => {
       const node = await post(`/nodes/${parent}/textfile`, { name })
       await load()
-      editing = node
+      edit(node)
     })
   }
 
   function newFolder(parent = currentId) {
     ask('Neuer Ordner', 'Name', 'Neuer Ordner', async (name) => {
-      await post(`/nodes/${parent}/mkdir`, { name })
+      await makeFolder(parent, name)
       await refreshAll()
     })
   }
@@ -448,7 +507,7 @@
 
   async function endShare(node) {
     await guard(async () => {
-      await api(`/nodes/${node.id}/shares`, { method: 'DELETE' })
+      await endShares(node.id)
       await refreshAll()
     })
   }
@@ -456,35 +515,53 @@
   function rename(node = single) {
     if (!node) return
     ask('Umbenennen', 'Neuer Name', node.name, async (name) => {
-      await api(`/nodes/${node.id}`, { method: 'PATCH', body: { name } })
+      if (name === node.name) return
+      await renameEntry(node.id, name)
+      if (node.id === currentId && isRemote(currentId)) await go(rootOf(storageOf(currentId)), { remember: false })
       await refreshAll()
     })
   }
+
+  const count = (n) => `${n} ${n === 1 ? 'Eintrag' : 'Einträge'}`
 
   async function remove(nodes = selection) {
     if (nodes.length === 0) return
-    await guard(async () => {
-      await post('/delete', { ids: nodes.map((n) => n.id) })
+    const ids = nodes.map((n) => n.id)
+    const run = async () => {
+      await removeEntries(ids)
+      if (ids.includes(currentId)) await go(rootOf(storageOf(currentId)), { remember: false })
       await refreshAll()
-    })
+    }
+    // Only Telegram has a trash. Elsewhere the files would be gone at once.
+    if (!isRemote(ids[0])) return guard(run)
+    const name = remoteById(storageOf(ids[0]))?.name
+    modal = {
+      type: 'confirm',
+      title: 'Endgültig löschen',
+      ok: 'Löschen',
+      danger: true,
+      text: `${nodes.length === 1 ? `„${nodes[0].name}“ wird` : `${count(nodes.length)} werden`} auf „${name}“ gelöscht. Dort gibt es keinen Papierkorb, das lässt sich nicht rückgängig machen.`,
+      action: run,
+    }
   }
 
-  function cut() {
-    clipboard = selection.map((n) => n.id)
-  }
+  const keepInClipboard = (move) => selection.length && (clipboard = { ids: selection.map((n) => n.id), move })
 
-  async function moveTo(list, target) {
-    const ids = list.filter((id) => id !== target)
+  async function sendTo(ids, target, move) {
+    ids = ids.filter((id) => id !== target)
     if (ids.length === 0) return
     await guard(async () => {
-      await post('/move', { ids, target })
-      clipboard = []
-      await refreshAll()
+      const queued = await send(ids, target, move)
+      if (queued) await poll()
+      else await refreshAll()
     })
   }
 
   async function paste() {
-    if (clipboard.length && mode === 'files') await moveTo(clipboard, currentId)
+    if (!clipboard.ids.length || mode !== 'files') return
+    const { ids, move } = clipboard
+    await sendTo(ids, currentId, move)
+    if (move && !error) clipboard = { ids: [], move: false }
   }
 
   async function restore(nodes = selection) {
@@ -501,7 +578,7 @@
       title: 'Endgültig löschen',
       ok: 'Löschen',
       danger: true,
-      text: nodes.length === 1 ? `„${nodes[0].name}“ wird unwiderruflich gelöscht, auch bei Telegram.` : `${nodes.length} Einträge werden unwiderruflich gelöscht, auch bei Telegram.`,
+      text: `${nodes.length === 1 ? `„${nodes[0].name}“ wird` : `${count(nodes.length)} werden`} unwiderruflich gelöscht, auch bei Telegram.`,
       action: async () => {
         await post('/trash/purge', { ids: nodes.map((n) => n.id) })
         await refreshAll()
@@ -520,7 +597,7 @@
     modal = {
       type: 'confirm',
       title: 'Tresor sperren',
-      text: 'Freigaben, SFTP, WebDAV und laufende Übertragungen halten an, bis die Passphrase wieder eingegeben wird.',
+      text: 'Freigaben, alle Speicher und laufende Übertragungen halten an, bis die Passphrase wieder eingegeben wird.',
       ok: 'Sperren',
       action: async () => {
         await post('/lock')
@@ -529,28 +606,15 @@
     }
   }
 
-  // One menu for right clicks and for the buttons of the toolbar, which it opens
-  // below. Its real height is only known once it is there, see placeMenu.
   function openMenu(e, entries, options = {}) {
     e.preventDefault()
     e.stopPropagation()
-    if (options.id && menu?.id === options.id) {
-      menu = null
-      return
-    }
-    if (entries.length === 0) {
+    if (entries.length === 0 || (options.id && menu?.id === options.id)) {
       menu = null
       return
     }
     const button = e.type === 'click' ? e.currentTarget.getBoundingClientRect() : null
     menu = { x: button ? button.left : e.clientX, y: button ? button.bottom + 6 : e.clientY, focus: !!button && e.detail === 0, ...options, entries }
-  }
-
-  function placeMenu(el) {
-    const { width, height } = el.getBoundingClientRect()
-    el.style.left = `${Math.max(8, Math.min(menu.x, innerWidth - width - 8))}px`
-    el.style.top = `${Math.max(8, Math.min(menu.y, innerHeight - height - 8))}px`
-    if (menu.focus) el.querySelector('button')?.focus()
   }
 
   const uploadMenu = (e) =>
@@ -563,99 +627,113 @@
       { id: 'upload' },
     )
 
+  const newEntries = () => [
+    { label: 'Neuer Ordner', icon: 'folderPlus', action: () => newFolder() },
+    ...(here ? [] : [{ label: 'Neues Textdokument', icon: 'note', action: () => newTextDocument() }]),
+  ]
+  const newMenu = (e) => openMenu(e, newEntries(), { id: 'new' })
+
+  function columnMenu(e) {
+    const entries = COLUMNS.filter((c) => !here || !c.telegram).map((c) => ({ label: labelOf(c, mode === 'trash'), checked: () => prefs.visible.includes(c.key), action: () => toggleColumn(c.key) }))
+    openMenu(e, entries, { title: 'Spalten', keep: true, id: 'columns' })
+  }
+
   const checkEntries = (ids, what) => [
     { label: `${what} prüfen`, icon: 'shield', action: () => verifyNodes(ids()) },
     { label: 'Inhalt prüfen (lädt herunter)', icon: 'scan', action: () => verifyNodes(ids(), true) },
   ]
 
   const shareEntries = (node) => [
-    { label: 'Teilen', icon: 'share', action: () => (modal = { type: 'share', node }) },
+    { label: 'Teilen', icon: 'share', action: () => show('share', node) },
     ...(node.shared ? [{ label: 'Freigabe beenden', icon: 'unlink', action: () => endShare(node) }] : []),
   ]
 
+  const pasteEntry = () => (clipboard.ids.length && mode === 'files' ? [{ label: `Einfügen (${clipboard.ids.length})`, icon: 'paste', keys: 'Strg+V', action: paste }] : [])
+
   function showMenu(e, node) {
-    if (node && !selected.has(node.id)) selected = new Set([node.id])
+    if (node && !selected.has(node.id)) {
+      selected = new Set([node.id])
+      anchor = node.id
+    }
     const many = selected.size > 1
     const title = node ? (many ? `${selected.size} ausgewählt` : node.name) : ''
-    const entries = []
+    let entries = []
     if (mode === 'trash') {
       if (node) {
-        entries.push({ label: 'Wiederherstellen', icon: 'restore', action: () => restore() })
-        entries.push({ sep: true })
-        entries.push({ label: 'Endgültig löschen', icon: 'trash', danger: true, keys: 'Entf', action: () => purge() })
+        entries = [
+          { label: 'Wiederherstellen', icon: 'restore', action: () => restore() },
+          { sep: true },
+          { label: 'Endgültig löschen', icon: 'trash', danger: true, keys: 'Entf', action: () => purge() },
+        ]
       }
     } else if (node) {
       const ids = () => selection.map((n) => n.id)
-      if (!many) entries.push({ label: 'Öffnen', icon: node.isDir ? 'folder' : 'open', keys: 'Enter', action: () => open(node), bold: true })
-      if (!many && editable(node)) entries.push({ label: 'Bearbeiten', icon: 'note', action: () => (editing = node) })
-      entries.push({ label: many || node.isDir ? 'Als ZIP herunterladen' : 'Herunterladen', icon: 'download', action: () => download() })
-      if (!many) entries.push(...shareEntries(node))
-      entries.push({ sep: true })
-      entries.push({ label: 'Ausschneiden', icon: 'cut', keys: 'Strg+X', action: cut })
-      if (!many) entries.push({ label: 'Umbenennen', icon: 'rename', keys: 'F2', action: () => rename(node) })
-      entries.push({ sep: true })
-      entries.push(...checkEntries(ids, many ? 'Auswahl' : node.isDir ? 'Ordner' : 'Datei'))
-      if (!many) entries.push({ label: 'Eigenschaften', icon: 'info', action: () => (modal = { type: 'props', node }) })
-      entries.push({ sep: true })
-      entries.push({ label: 'Löschen', icon: 'trash', danger: true, keys: 'Entf', action: () => remove() })
-    } else if (mode === 'files') {
-      entries.push({ label: 'Neuer Ordner', icon: 'folderPlus', action: () => newFolder() })
-      entries.push({ label: 'Neues Textdokument', icon: 'note', action: () => newTextDocument() })
-      entries.push({ label: 'Dateien hochladen', icon: 'upload', action: () => fileInput.click() })
-      entries.push({ label: 'Ordner hochladen', icon: 'folder', action: pickFolderClick })
-      if (clipboard.length) entries.push({ label: `Einfügen (${clipboard.length})`, icon: 'paste', keys: 'Strg+V', action: paste })
-      entries.push({ sep: true })
-      entries.push(...checkEntries(() => [currentId], 'Ordner'))
-      entries.push({ sep: true })
-      entries.push({ label: 'Aktualisieren', icon: 'refresh', keys: 'F5', action: refreshAll })
+      entries = [
+        ...(many ? [] : [{ label: 'Öffnen', icon: node.isDir ? 'folder' : 'open', keys: 'Enter', action: () => open(node), bold: true }]),
+        ...(!many && mode === 'search' ? [{ label: 'Im Ordner anzeigen', icon: 'folder', action: () => reveal({ folderId: node.parentId, nodeId: node.id }) }] : []),
+        ...(!many && !node.remote && editable(node) ? [{ label: 'Bearbeiten', icon: 'note', action: () => edit(node) }] : []),
+        { label: many || node.isDir ? 'Als ZIP herunterladen' : 'Herunterladen', icon: 'download', action: () => download() },
+        ...(many ? [] : shareEntries(node)),
+        { sep: true },
+        { label: 'Kopieren', icon: 'copy', keys: 'Strg+C', action: () => keepInClipboard(false) },
+        { label: 'Ausschneiden', icon: 'cut', keys: 'Strg+X', action: () => keepInClipboard(true) },
+        ...(many ? [] : [{ label: 'Umbenennen', icon: 'rename', keys: 'F2', action: () => rename(node) }]),
+        { sep: true },
+        ...(node.remote ? [] : checkEntries(ids, many ? 'Auswahl' : node.isDir ? 'Ordner' : 'Datei')),
+        ...(many ? [] : [{ label: 'Eigenschaften', icon: 'info', action: () => show('props', node) }]),
+        ...(node.remote && many ? [] : [{ sep: true }]),
+        { label: 'Löschen', icon: 'trash', danger: true, keys: 'Entf', action: () => remove() },
+      ]
+    } else if (mode === 'files' && !homeless) {
+      entries = [
+        ...newEntries(),
+        { label: 'Dateien hochladen', icon: 'upload', action: () => fileInput.click() },
+        { label: 'Ordner hochladen', icon: 'folder', action: pickFolderClick },
+        ...pasteEntry(),
+        { sep: true },
+        ...(here ? [] : [...checkEntries(() => [currentId], 'Ordner'), { sep: true }]),
+        { label: 'Aktualisieren', icon: 'refresh', keys: 'F5', action: refreshAll },
+      ]
     }
     openMenu(e, entries, { title })
   }
 
-  function treeMenu(e, node) {
-    const root = node.id === ROOT
-    const entries = [
-      { label: 'Öffnen', icon: 'folder', bold: true, action: () => go(node.id) },
-      { label: 'Neuer Ordner', icon: 'folderPlus', action: () => newFolder(node.id) },
-      { label: 'Als ZIP herunterladen', icon: 'download', action: () => download([node]) },
-      ...(root ? [] : shareEntries(node)),
-      { sep: true },
-      ...(root ? [] : [{ label: 'Umbenennen', icon: 'rename', action: () => rename(node) }]),
-      ...checkEntries(() => [node.id], 'Ordner'),
-      { label: 'Eigenschaften', icon: 'info', action: () => (modal = { type: 'props', node }) },
-      ...(root ? [] : [{ sep: true }, { label: 'Löschen', icon: 'trash', danger: true, action: () => remove([node]) }]),
-    ]
-    openMenu(e, entries, { title: root ? 'Dieser Speicher' : node.name })
-  }
-
-  function navMenu(e) {
-    openMenu(e, [
-      { label: 'Neuer Ordner', icon: 'folderPlus', action: () => newFolder(ROOT) },
-      { label: 'Aktualisieren', icon: 'refresh', action: refreshAll },
-    ])
-  }
-
-  function menuKey(e) {
-    if (e.key === 'Escape') {
-      menu = null
-    } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) {
-      e.preventDefault()
-      const all = [...document.querySelectorAll('.menu button')]
-      const at = all.indexOf(document.activeElement)
-      const next = e.key === 'Home' ? 0 : e.key === 'End' ? -1 : e.key === 'ArrowDown' ? (at + 1) % all.length : at <= 0 ? -1 : at - 1
-      all.at(next)?.focus()
+  function treeMenu(e, row) {
+    const { id, node } = row
+    const remote = storageOf(id)
+    const named = { ...node, remote: remote || undefined }
+    if (row.storage && !remote && telegramOut) {
+      openMenu(e, [{ label: 'Mit Telegram verbinden', icon: 'plane', action: onconnect }], { title: 'Telegram' })
+      return
     }
+    const entries = [
+      { label: 'Öffnen', icon: 'folder', bold: true, action: () => go(id) },
+      { label: 'Neuer Ordner', icon: 'folderPlus', action: () => newFolder(id) },
+      ...(clipboard.ids.length ? [{ label: `Hier einfügen (${clipboard.ids.length})`, icon: 'paste', action: async () => { await go(id); await paste() } }] : []),
+      { label: 'Als ZIP herunterladen', icon: 'download', action: () => download([named]) },
+      ...(row.storage ? [] : shareEntries(named)),
+      { sep: true },
+      ...(row.storage ? [] : [{ label: 'Umbenennen', icon: 'rename', action: () => rename(named) }]),
+      ...(remote ? [] : checkEntries(() => [id], 'Ordner')),
+      { label: 'Eigenschaften', icon: 'info', action: () => show('props', named) },
+      ...(row.storage ? [{ label: 'Speicher einrichten', icon: 'settings', action: () => (remote ? openSettings('storages', { edit: remote }) : openSettings('telegram')) }] : []),
+      ...(row.storage ? [] : [{ sep: true }, { label: 'Löschen', icon: 'trash', danger: true, action: () => remove([named]) }]),
+    ]
+    openMenu(e, entries, { title: node.name })
   }
 
   function onKey(e) {
     if (modal || conflict || editing || e.target.closest?.('input, select, textarea, dialog')) return
     if (menu) {
-      menuKey(e)
+      menuView?.key(e)
       return
     }
-    const listed = mode === 'files' || mode === 'search' || mode === 'trash'
     const ctrl = e.ctrlKey || e.metaKey
-    if (e.key === 'Delete') {
+    if (e.altKey) {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+      e.preventDefault()
+      e.key === 'ArrowLeft' ? goBack() : goForward()
+    } else if (e.key === 'Delete') {
       mode === 'trash' ? purge() : canEdit && remove()
     } else if (e.key === 'F2' && canEdit) {
       e.preventDefault()
@@ -671,32 +749,77 @@
     } else if (ctrl && e.key === 'a' && listed) {
       e.preventDefault()
       selected = new Set(items.map((n) => n.id))
+    } else if (ctrl && e.key === 'c' && canEdit && !getSelection()?.toString()) {
+      keepInClipboard(false)
     } else if (ctrl && e.key === 'x' && canEdit) {
-      cut()
+      keepInClipboard(true)
     } else if (ctrl && e.key === 'v') {
       paste()
     } else if (e.key === 'Escape') {
       selected = new Set()
-      clipboard = []
-    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      if (sorted.length === 0) return
+      clipboard = { ids: [], move: false }
+    } else if (!ctrl && listed && sorted.length) {
+      const moves = { ArrowDown: perRow, ArrowUp: -perRow, Home: -Infinity, End: Infinity, ...(view === 'icons' ? { ArrowLeft: -1, ArrowRight: 1 } : {}) }
+      if (!(e.key in moves)) return
       e.preventDefault()
-      const at = sorted.findIndex((n) => n.id === anchor)
-      const next = sorted[Math.max(0, Math.min(sorted.length - 1, at + (e.key === 'ArrowDown' ? 1 : -1)))]
-      selected = new Set([next.id])
-      anchor = next.id
-      document.getElementById(`item-${next.id}`)?.scrollIntoView({ block: 'nearest' })
+      const at = sorted.findIndex((n) => n.id === cursor)
+      const next = at < 0 ? 0 : Math.max(0, Math.min(sorted.length - 1, at + moves[e.key]))
+      const from = sorted.findIndex((n) => n.id === anchor)
+      cursor = sorted[next].id
+      if (e.shiftKey && from >= 0) {
+        selected = new Set(sorted.slice(Math.min(from, next), Math.max(from, next) + 1).map((n) => n.id))
+      } else {
+        selected = new Set([cursor])
+        anchor = cursor
+      }
+      list?.show(next)
     }
   }
+  // The arrow keys go on from the last file that was clicked or reached.
+  let cursor = null
+  $effect(() => {
+    cursor = anchor
+  })
+
+  // What is dragged within the page. The browser hides it until it is dropped.
+  let dragged = []
 
   function onDragStart(e, node) {
-    const ids = selected.has(node.id) ? [...selected] : [node.id]
-    e.dataTransfer.setData('application/x-telex-nodes', JSON.stringify(ids))
-    e.dataTransfer.effectAllowed = 'move'
+    dragged = selected.has(node.id) ? [...selected] : [node.id]
+    e.dataTransfer.setData('application/x-telex-nodes', JSON.stringify(dragged))
+    e.dataTransfer.effectAllowed = 'copyMove'
   }
 
-  function hasFiles(e) {
-    return [...e.dataTransfer.types].includes('Files')
+  const hasFiles = (e) => [...e.dataTransfer.types].includes('Files')
+  // Within a storage files move, unless Ctrl is held. To another one they are copied.
+  const moves = (e, ids, target) => (e.ctrlKey || e.metaKey ? false : e.shiftKey || storageOf(ids[0]) === storageOf(target))
+
+  function canDrop(e, target) {
+    if (hasFiles(e)) {
+      e.preventDefault()
+      e.stopPropagation()
+      e.dataTransfer.dropEffect = 'copy'
+      return true
+    }
+    if (!e.dataTransfer.types.includes('application/x-telex-nodes') || !dragged.length || dragged.includes(target)) return false
+    e.preventDefault()
+    e.dataTransfer.dropEffect = moves(e, dragged, target) ? 'move' : 'copy'
+    return true
+  }
+
+  async function dropOn(e, target) {
+    e.preventDefault()
+    e.stopPropagation()
+    dragging = false
+    if (hasFiles(e)) {
+      await guard(() => addDropped(e.dataTransfer, target, encrypt))
+      await refreshAll()
+      return
+    }
+    const raw = e.dataTransfer.getData('application/x-telex-nodes')
+    if (!raw) return
+    const ids = JSON.parse(raw)
+    await sendTo(ids, target, moves(e, ids, target))
   }
 
   // Next to the file list a dropped file would replace the page and stop uploads.
@@ -704,22 +827,6 @@
     if (e.defaultPrevented || !e.dataTransfer || !hasFiles(e) || e.target.closest?.('.cm-editor, input[type="file"]')) return
     e.preventDefault()
     e.dataTransfer.dropEffect = 'none'
-  }
-
-  async function onDrop(e) {
-    dragging = false
-    if (!hasFiles(e) || mode !== 'files') return
-    e.preventDefault()
-    await guard(() => addDropped(e.dataTransfer, currentId, encrypt))
-    await refreshAll()
-  }
-
-  function dropOnFolder(e, node) {
-    const raw = e.dataTransfer.getData('application/x-telex-nodes')
-    if (!raw || !node.isDir) return
-    e.preventDefault()
-    e.stopPropagation()
-    moveTo(JSON.parse(raw), node.id)
   }
 
   function pickFiles(e) {
@@ -730,13 +837,7 @@
   function pickResume(e) {
     const [file] = e.target.files
     e.target.value = ''
-    if (!file) return
-    try {
-      error = ''
-      resume(file, resumeTarget)
-    } catch (err) {
-      error = err.message
-    }
+    if (file) guard(() => resume(file, resumeTarget))
   }
 
   function chooseResume(upload) {
@@ -769,9 +870,9 @@
   }
 
   async function pickFolder(e) {
-    const list = [...e.target.files]
+    const files = [...e.target.files]
     e.target.value = ''
-    await guard(() => addFolderInput(list, currentId, encrypt))
+    await guard(() => addFolderInput(files, currentId, encrypt))
     await refreshAll()
   }
 
@@ -793,57 +894,74 @@
 
   // Conflicts of parallel uploads queue up, so only one question shows at a time.
   let conflictChain = Promise.resolve()
-  uploads.resolveConflict = (name) => {
-    const answer = conflictChain.then(() => new Promise((resolve) => (conflict = { name, resolve })))
+  uploads.resolveConflict = (name, parentId) => {
+    const answer = conflictChain.then(() => new Promise((resolve) => (conflict = { name, remote: isRemote(parentId), resolve })))
     conflictChain = answer.catch(() => {})
     return answer
   }
   // Also for uploads into subfolders: the sizes shown here include them.
-  uploads.onDone = () => {
-    if (mode === 'files') load()
+  uploads.onDone = (parentId) => {
+    if (mode === 'files' && storageOf(parentId) === storageOf(currentId)) reloadSoon()
   }
 
   let lastJobs = 0
   let lastVerified = -1
   function gotVerify(check) {
     verify = check
-    if (lastVerified !== -1 && check.done !== lastVerified) load()
+    if (lastVerified !== -1 && check.done !== lastVerified) reloadSoon()
     lastVerified = check.done
   }
-  function gotJobs(list) {
-    jobs = list
-    syncJobs(list)
-    if (list.length !== lastJobs) load()
-    lastJobs = list.length
+  function gotJobs(jobs) {
+    syncJobs(jobs)
+    if (jobs.length !== lastJobs) reloadSoon()
+    lastJobs = jobs.length
+  }
+  function gotRemotes(next) {
+    const changed = setRemotes(next)
+    if (changed.includes(here)) reloadSoon()
   }
 
-  // Without the event stream everything is polled, as before.
+  // Without the event stream everything is polled.
   async function poll() {
-    const folder = currentId
-    const [list, check, st, open] = await Promise.all([api('/jobs'), api('/verify'), api('/stats'), api(`/nodes/${folder}/uploads`)].map((p) => p.catch(() => null)))
+    const get = (p) => api(p).catch(() => null)
+    const [jobs, check, st, moving, storages] = await Promise.all([get('/jobs'), get('/verify'), get('/stats'), get('/transfers'), get('/remotes')])
     if (st) stats = st
-    if (open && folder === currentId) unfinished = open
     if (check) gotVerify(check)
-    if (list) gotJobs(list)
+    if (jobs) gotJobs(jobs)
+    if (moving) syncTransfers(moving)
+    if (storages) gotRemotes(storages)
   }
 
-  // Changes from elsewhere (another tab, the app, SFTP) arrive as events and
-  // reload the folder, a little delayed so a burst of changes loads once.
+  // Changes from elsewhere (another tab, the app, SFTP) reload the folder, a
+  // little delayed so that a burst of changes loads once.
   let reloadTimer = 0
   function reloadSoon() {
-    clearTimeout(reloadTimer)
-    reloadTimer = setTimeout(refreshAll, 250)
+    if (reloadTimer) return
+    reloadTimer = setTimeout(() => {
+      reloadTimer = 0
+      load()
+    }, 250)
+  }
+  let treeTimer = 0
+  function filesChanged() {
+    if (!here || mode === 'shares') reloadSoon()
+    if (treeTimer || !hasTelegram) return
+    treeTimer = setTimeout(() => {
+      treeTimer = 0
+      loadFolders().catch(() => {})
+    }, 300)
   }
 
   // The Android app opens its admin pages as #settings, #logs or #shares.
   // Untracked, or every later change of the view would run this again.
   $effect(() =>
     untrack(() => {
-      loadRoot()
+      if (hasTelegram) loadFolders().catch((err) => (error = err.message))
+      loadRemotes().catch((err) => (error = err.message))
       const hash = location.hash.slice(1)
-      if (hash === 'settings') modal = { type: 'settings' }
+      if (hash === 'settings') openSettings()
       if (hash === 'logs' || hash === 'shares') setMode(hash)
-      else load()
+      else if (hasTelegram && !telegramOut) load()
       if (!live()) poll()
     }),
   )
@@ -853,19 +971,24 @@
       on('stats', (st) => (stats = st)),
       on('verify', gotVerify),
       on('jobs', gotJobs),
-      on('files', reloadSoon),
-      on('open', reloadSoon),
+      on('transfers', syncTransfers),
+      on('remotes', gotRemotes),
+      on('files', filesChanged),
+      on('open', filesChanged),
     ]
     const timer = setInterval(() => {
-      if (!live()) poll()
-      // A small file can reach Telegram before this page knows its id, so no
-      // event would ever finish it.
-      else if (uploads.items.some((i) => i.state === 'server' && !i.job)) api('/jobs').then(gotJobs, () => {})
+      if (!live()) return poll()
+      // Something small can be done before this page or the event stream ever
+      // saw it on its way, so no event would finish it.
+      if (uploads.items.some((i) => i.state === 'server' && i.nodeId && !i.job)) api('/jobs').then(gotJobs, () => {})
+      if (transfers().length || uploads.items.some((i) => i.state === 'server' && i.transferId)) api('/transfers').then(syncTransfers, () => {})
     }, 2000)
     return () => {
       offs.forEach((off) => off())
       clearInterval(timer)
       clearTimeout(reloadTimer)
+      clearTimeout(treeTimer)
+      reloadTimer = treeTimer = 0
     }
   })
 
@@ -874,36 +997,29 @@
     load()
   }
 
-  const pendingTotal = $derived(uploads.items.filter((i) => ['queued', 'running', 'server'].includes(i.state)).length)
+  const pendingTotal = $derived(uploads.items.filter((i) => ['queued', 'running', 'server'].includes(i.state)).length + transfers().filter((t) => !t.upload && t.state === 'pending').length)
+  const NAMES = { trash: 'Papierkorb', shares: 'Freigaben', logs: 'Protokoll' }
 </script>
 
 <svelte:window
-  bind:innerWidth={windowWidth}
   onkeydown={onKey}
   onclick={() => (menu = null)}
   onpointerdowncapture={(e) => { if (menu && !e.target.closest?.('.menu, [aria-haspopup]')) menu = null }}
+  onmouseup={(e) => { if (e.button === 3 || e.button === 4) { e.preventDefault(); e.button === 3 ? goBack() : goForward() } }}
   ondragover={catchFiles}
   ondrop={catchFiles}
 />
 
 {#snippet uploadActions(row)}
   <span class="tmp-actions">
-    {#if row.item?.state === 'error'}<button class="secondary" onclick={() => retryUpload(row.item)}>Wiederholen</button>{/if}
+    {#if row.item?.state === 'error'}<button class="icon" title="Wiederholen" aria-label="Wiederholen" onclick={() => retryUpload(row.item)}><Icon name="restore" size={16} /></button>{/if}
     {#if !row.item}<button class="secondary" title="Die Datei noch einmal auswählen, der Upload läuft dort weiter" onclick={() => chooseResume(row.upload)}>Fortsetzen</button>{/if}
-    <button class="secondary" onclick={() => discardUpload(row)}>Verwerfen</button>
+    <button class="icon" title="Upload verwerfen" aria-label="Upload verwerfen" onclick={() => discardUpload(row)}><Icon name="close" size={15} /></button>
   </span>
 {/snippet}
 
-{#snippet navLink(id, icon, label, count)}
-  <button class="link" class:active={mode === id} aria-current={mode === id ? 'page' : undefined} onclick={() => setMode(id)}>
-    <Icon name={icon} /><span>{label}</span>{#if count}<b class="count">{count}</b>{/if}
-  </button>
-{/snippet}
-
-{#snippet sortHead(key, label)}
-  <button onclick={() => sortBy(key)}>
-    <span>{label}</span>{#if sort.key === key}<i class="arrow" class:desc={sort.dir < 0}><Icon name="up" size={13} /></i>{/if}
-  </button>
+{#snippet act(icon, label, action, options = {})}
+  <button class="act" class:danger={options.danger} title={options.keys ? `${label} (${options.keys})` : label} aria-label={label} disabled={options.disabled} onclick={action}><Icon name={icon} size={17} /><span>{label}</span></button>
 {/snippet}
 
 <input type="file" hidden bind:this={resumeInput} onchange={pickResume} />
@@ -912,325 +1028,236 @@
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="app" oncontextmenu={(e) => { if (!e.target.closest('input, textarea')) e.preventDefault() }}>
-  {#if navOpen}
-    <button class="scrim" aria-label="Menü schließen" onclick={() => (navOpen = false)}></button>
-  {/if}
-  <aside class="nav" class:open={navOpen} aria-label="Navigation" oncontextmenu={navMenu}>
-    <div class="brand">
-      <FileIcon node={{ isDir: true }} size={26} open />
-      <strong>Telegram Explorer</strong>
-      <button class="icon only-narrow" aria-label="Menü schließen" onclick={() => (navOpen = false)}><Icon name="close" /></button>
-    </div>
-
-    <h2>Ordner</h2>
-    <div class="tree" role="tree" aria-label="Ordner">
-      {#if rootNode}
-        <TreeNode node={rootNode} label="Dieser Speicher" currentId={mode === 'files' ? currentId : 0} version={treeVersion} onnavigate={go} ondropnodes={moveTo} oncontext={treeMenu} startOpen />
-      {/if}
-    </div>
-
-    <div class="links">
-      <h2>Verwaltung</h2>
-      {@render navLink('shares', 'link', 'Freigaben', stats?.shares)}
-      {@render navLink('trash', 'trash', 'Papierkorb', stats?.trashFiles)}
-      {@render navLink('logs', 'history', 'Protokoll', 0)}
-      <button class="link" onclick={() => { navOpen = false; modal = { type: 'settings' } }}><Icon name="settings" /><span>Einstellungen</span></button>
-      {#if isApp}
-        <button class="link" onclick={() => send({ type: 'lock' })}><Icon name="phone" /><span>App sperren</span></button>
-        <button class="link" onclick={() => send({ type: 'appSettings' })}><Icon name="settings" /><span>App-Einstellungen</span></button>
-      {/if}
-    </div>
-
-    <div class="account">
-      <div class="who">
-        <i aria-hidden="true">{(app.username ?? '?').slice(0, 1).toUpperCase()}</i>
-        <div><strong>{app.username}</strong><small title={app.telegram?.user}>{app.telegram?.user ?? 'Telegram'}</small></div>
-      </div>
-      <button class="secondary" title="Tresor sperren" onclick={lockVault}><Icon name="lock" size={16} />Sperren</button>
-      <button class="secondary" onclick={logout}><Icon name="logout" size={16} />Abmelden</button>
-    </div>
-  </aside>
+  <Sidebar
+    bind:open={navOpen}
+    {app}
+    {storages}
+    {currentId}
+    {mode}
+    {stats}
+    hasTrash={hasTelegram}
+    onmode={setMode}
+    onsettings={() => openSettings()}
+    onadd={() => openSettings('storages', { add: true })}
+    onlock={lockVault}
+    onlogout={logout}
+    onnavigate={go}
+    oncontext={treeMenu}
+    candrop={canDrop}
+    ondrop={dropOn}
+  />
 
   <div class="main">
     <div class="address">
       <button class="icon only-narrow" aria-label="Menü" aria-expanded={navOpen} onclick={() => (navOpen = true)}><Icon name="menu" /></button>
       <div class="steps">
-        <button class="icon" aria-label="Zurück" title="Zurück" disabled={mode === 'files' && !back.length} onclick={goBack}><Icon name="back" /></button>
-        <button class="icon" aria-label="Vorwärts" title="Vorwärts" disabled={mode !== 'files' || !forward.length} onclick={goForward}><Icon name="forward" /></button>
-        <button class="icon" aria-label="Übergeordneter Ordner" title="Übergeordneter Ordner" disabled={mode !== 'files' || path.length < 2} onclick={goUp}><Icon name="up" /></button>
+        <button class="icon" aria-label="Zurück" title="Zurück (Alt+←)" disabled={mode === 'files' && !back.length} onclick={goBack}><Icon name="back" /></button>
+        <button class="icon forward" aria-label="Vorwärts" title="Vorwärts (Alt+→)" disabled={mode !== 'files' || !forward.length} onclick={goForward}><Icon name="forward" /></button>
+        <button class="icon" aria-label="Übergeordneter Ordner" title="Übergeordneter Ordner (Rücktaste)" disabled={mode !== 'files' || path.length < 2} onclick={goUp}><Icon name="up" /></button>
       </div>
       <nav class="crumbs" aria-label="Pfad">
-        {#if mode === 'trash'}
-          <span class="crumb static">Papierkorb</span>
-        {:else if mode === 'shares'}
-          <span class="crumb static">Freigaben</span>
-        {:else if mode === 'logs'}
-          <span class="crumb static">Protokoll</span>
-        {:else if mode === 'search'}
-          <span class="crumb static">Suchergebnisse für „{query}“</span>
+        {#if mode === 'search'}
+          <span class="crumb static">Suche nach „{query}“ {here && path.length > 1 ? `in „${path.at(-1).name}“` : `auf „${storage?.name ?? ''}“`}</span>
+        {:else if mode !== 'files'}
+          <span class="crumb static">{NAMES[mode]}</span>
+        {:else if homeless}
+          <span class="crumb static">Speicher</span>
         {:else}
           {#each path as part, i (part.id)}
             {#if i > 0}<Icon name="chevron" size={12} />{/if}
-            <button class="crumb" class:here={i === path.length - 1} onclick={() => go(part.id)}>{part.name || 'Dieser Speicher'}</button>
+            <button class="crumb" class:here={i === path.length - 1} onclick={() => go(part.id)} ondragover={(e) => canDrop(e, part.id)} ondrop={(e) => dropOn(e, part.id)}>
+              {#if i === 0 && storage}<Icon name={KINDS[storage.kind].icon} size={15} />{/if}<span>{part.name || 'Telegram'}</span>
+            </button>
           {/each}
         {/if}
+        <span class="grow"></span>
+        <button class="icon reload" class:busy={slow} aria-label="Aktualisieren" title="Aktualisieren (F5)" onclick={refreshAll}><Icon name="refresh" size={16} /></button>
       </nav>
-      <button class="icon" aria-label="Aktualisieren" title="Aktualisieren (F5)" onclick={refreshAll}><Icon name="refresh" /></button>
       <label class="search">
         <Icon name="search" size={16} />
-        <input type="search" placeholder="Suchen" aria-label="Suchen" bind:value={query} oninput={onSearch} />
+        <input type="search" placeholder="Suchen" title={storage ? `Sucht auf „${storage.name}“${here && path.length > 1 ? ' in diesem Ordner' : ''}` : undefined} aria-label="Suchen" bind:value={query} oninput={onSearch} />
       </label>
     </div>
 
-    {#if mode === 'files' || mode === 'search' || mode === 'trash'}
-      <div class="toolbar" class:bin={mode === 'trash'} class:picked={selection.length} role="toolbar" aria-label="Aktionen">
-        {#if mode === 'trash'}
-          <button class="secondary" aria-label="Wiederherstellen" title="Wiederherstellen" disabled={!selection.length} onclick={() => restore()}><Icon name="restore" /><span>Wiederherstellen</span></button>
-          <button class="secondary warnish" aria-label="Endgültig löschen" title="Endgültig löschen (Entf)" disabled={!selection.length} onclick={() => purge()}><Icon name="trash" /><span>Endgültig löschen</span></button>
-          <button class="secondary warnish" disabled={!items.length} onclick={() => purge(items)}>Papierkorb leeren</button>
-        {:else}
+    {#if listed && !homeless}
+      <div class="toolbar" class:picked={selection.length} role="toolbar" aria-label="Aktionen">
+        {#if mode === 'files'}
           <div class="create">
-            <button class="primary" disabled={mode !== 'files'} onclick={uploadMenu} aria-haspopup="menu" aria-expanded={menu?.id === 'upload'}>
-              <Icon name="upload" />Hochladen<Icon name="down" size={14} />
-            </button>
-            <button class="secondary" aria-label="Neuer Ordner" title="Neuer Ordner" disabled={mode !== 'files'} onclick={() => newFolder()}><Icon name="folderPlus" /><span>Neuer Ordner</span></button>
-            <button class="secondary text-doc" aria-label="Neues Textdokument" title="Neues Textdokument" disabled={mode !== 'files'} onclick={() => newTextDocument()}><Icon name="note" /><span>Textdokument</span></button>
-            <button
-              class="secondary mode"
-              class:plain={!encrypt}
-              disabled={mode !== 'files'}
-              title="{encrypt ? 'Verschlüsselt' : 'Unverschlüsselt'}: gilt für den nächsten Upload in diesem Ordner"
-              aria-label="Uploads verschlüsseln"
-              aria-pressed={encrypt}
-              onclick={() => (encrypt = !encrypt)}
-            >
-              <Icon name={encrypt ? 'lock' : 'unlock'} /><span>{encrypt ? 'Verschlüsselt' : 'Unverschlüsselt'}</span>
-            </button>
+            <button class="primary" onclick={uploadMenu} aria-haspopup="menu" aria-expanded={menu?.id === 'upload'}><Icon name="upload" size={17} />Hochladen<Icon name="down" size={13} /></button>
+            <button class="secondary" onclick={newMenu} aria-haspopup="menu" aria-expanded={menu?.id === 'new'}><Icon name="plus" size={17} />Neu<Icon name="down" size={13} /></button>
+            {#if !here}
+              <button
+                class="act mode"
+                class:plain={!encrypt}
+                title="{encrypt ? 'Verschlüsselt' : 'Unverschlüsselt'}: gilt für die nächsten Uploads in diesen Ordner"
+                aria-label="Uploads verschlüsseln"
+                aria-pressed={encrypt}
+                onclick={() => (encrypt = !encrypt)}
+              >
+                <Icon name={encrypt ? 'lock' : 'unlock'} size={17} /><span>{encrypt ? 'Verschlüsselt' : 'Unverschlüsselt'}</span>
+              </button>
+            {/if}
           </div>
-          <button class="secondary only-narrow unpick" aria-label="Auswahl aufheben" onclick={() => (selected = new Set())}><Icon name="close" size={16} />{selection.length}</button>
-          <div class="group selection" role="group" aria-label="Auswahl">
-            <button aria-label="Herunterladen" title="Herunterladen" disabled={!selection.length} onclick={() => download()}><Icon name="download" /></button>
-            <button aria-label="Teilen" title="Teilen" disabled={!single} onclick={() => (modal = { type: 'share', node: single })}><Icon name="share" /></button>
-            <button aria-label="Umbenennen" title="Umbenennen (F2)" disabled={!single} onclick={() => rename()}><Icon name="rename" /></button>
-            <button aria-label="Ausschneiden" title="Ausschneiden (Strg+X)" disabled={!selection.length} onclick={cut}><Icon name="cut" /></button>
-            <button class="paste" aria-label="Einfügen" title="Einfügen (Strg+V)" disabled={!clipboard.length || mode !== 'files'} onclick={paste}><Icon name="paste" /></button>
-            <button class="danger" aria-label="Löschen" title="Löschen (Entf)" disabled={!selection.length} onclick={() => remove()}><Icon name="trash" /></button>
+        {/if}
+        {#if selection.length}
+          <div class="selection" role="group" aria-label="Auswahl">
+            <button class="act count" title="Auswahl aufheben (Esc)" aria-label="Auswahl aufheben" onclick={() => (selected = new Set())}><Icon name="close" size={15} /><b>{selection.length}</b></button>
+            {#if mode === 'trash'}
+              {@render act('restore', 'Wiederherstellen', () => restore())}
+              {@render act('trash', 'Endgültig löschen', () => purge(), { keys: 'Entf', danger: true })}
+            {:else}
+              {@render act('download', 'Herunterladen', () => download())}
+              {#if single}
+                {@render act('share', 'Teilen', () => show('share', single))}
+                {@render act('rename', 'Umbenennen', () => rename(), { keys: 'F2' })}
+              {/if}
+              {@render act('copy', 'Kopieren', () => keepInClipboard(false), { keys: 'Strg+C' })}
+              {@render act('cut', 'Ausschneiden', () => keepInClipboard(true), { keys: 'Strg+X' })}
+              {@render act('trash', 'Löschen', () => remove(), { keys: 'Entf', danger: true })}
+            {/if}
           </div>
-          <button class="secondary check" aria-label="Ordner prüfen" title="Prüft ohne Download, ob alle Dateien in diesem Ordner noch bei Telegram liegen" disabled={mode !== 'files'} onclick={() => verifyNodes([currentId])}><Icon name="shield" /><span>Ordner prüfen</span></button>
+        {/if}
+        {#if clipboard.ids.length && mode === 'files'}
+          <button class="secondary" title="Strg+V" onclick={paste}><Icon name="paste" size={17} />Einfügen ({clipboard.ids.length})</button>
+        {/if}
+        {#if mode === 'trash' && items.length && !selection.length}
+          {@render act('trash', 'Papierkorb leeren', () => purge(items), { danger: true })}
         {/if}
         <span class="grow"></span>
-        {#if view === 'details' && windowWidth >= 760}
-          <button class="secondary cols" aria-label="Spalten" title="Spalten auswählen" aria-haspopup="menu" aria-expanded={menu?.id === 'columns'} onclick={showColumnMenu}><Icon name="columns" /><span>Spalten</span></button>
+        {#if view === 'details'}
+          <button class="icon cols" aria-label="Spalten auswählen" title="Spalten auswählen" aria-haspopup="menu" aria-expanded={menu?.id === 'columns'} onclick={columnMenu}><Icon name="columns" /></button>
         {/if}
-        <div class="group" role="group" aria-label="Ansicht">
-          <button class:on={view === 'details'} aria-pressed={view === 'details'} aria-label="Details" title="Details" onclick={() => setView('details')}><Icon name="list" /></button>
-          <button class:on={view === 'icons'} aria-pressed={view === 'icons'} aria-label="Große Symbole" title="Große Symbole" onclick={() => setView('icons')}><Icon name="grid" /></button>
-        </div>
+        <button class="icon" aria-label={view === 'details' ? 'Große Symbole' : 'Details'} title={view === 'details' ? 'Große Symbole' : 'Details'} onclick={() => setView(view === 'details' ? 'icons' : 'details')}><Icon name={view === 'details' ? 'grid' : 'list'} /></button>
       </div>
     {/if}
 
-    {#if sharedCount && mode === 'files'}
-      <div class="shared-banner" role="status">
+    {#if sharedCount && mode === 'files' && !homeless}
+      <div class="banner" role="status">
         <span>{sharedCount === 1 ? '1 geteilte Datei' : `${sharedCount} geteilte Dateien`} in diesen Ordner hochladen?</span>
         <button class="primary" onclick={uploadShared}>Hochladen</button>
-        <button class="secondary" onclick={() => send({ type: 'sharedDrop' })}>Verwerfen</button>
+        <button class="secondary" onclick={() => tellApp({ type: 'sharedDrop' })}>Verwerfen</button>
       </div>
     {/if}
 
     {#if error}
-      <div class="error" role="alert">
+      <div class="banner error" role="alert">
         <span>{error}</span>
         <button class="icon" aria-label="Meldung schließen" onclick={() => (error = '')}><Icon name="close" size={14} /></button>
       </div>
     {/if}
+    {#if mode === 'search' && partial && loaded}
+      <div class="banner" role="status"><span>Die Suche war nicht vollständig, es kann weitere Treffer geben. Öffne einen Unterordner oder suche genauer.</span></div>
+    {/if}
 
-    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
     <main
       class="pane"
       aria-label="Dateien"
-      oncontextmenu={(e) => showMenu(e, null)}
-      onclick={(e) => { if (e.target === e.currentTarget || e.target.classList.contains('grid')) selected = new Set() }}
-      ondragover={(e) => { if (hasFiles(e) && mode === 'files') { e.preventDefault(); dragging = true } }}
+      aria-busy={slow}
+      ondragover={(e) => { if (hasFiles(e) && mode === 'files' && !homeless && !e.defaultPrevented) { e.preventDefault(); dragging = true } else dragging = false }}
       ondragleave={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) dragging = false }}
-      ondrop={onDrop}
+      ondrop={(e) => { if (mode === 'files' && !homeless) dropOn(e, currentId) }}
     >
-      <div class="scroll">
-        {#if mode === 'shares'}
-          <Shares version={treeVersion} onreveal={reveal} onerror={(m) => (error = m)} />
-        {:else if mode === 'logs'}
-          <Logs version={treeVersion} onerror={(m) => (error = m)} />
-        {:else if items.length === 0 && unfinishedRows.length === 0}
-          <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-          <div class="empty">
-            {#if !loaded}
-              <p>Wird geladen …</p>
-            {:else if mode === 'trash'}
-              <Icon name="trash" size={44} />
-              <p>Der Papierkorb ist leer.</p>
-            {:else if mode === 'search'}
-              <Icon name="search" size={44} />
-              <p>Keine Treffer.</p>
-            {:else}
-              <Icon name="folder" size={44} />
-              <p>Dieser Ordner ist leer.</p>
-              <small>Dateien hierher ziehen oder über „Hochladen“ auswählen.</small>
-            {/if}
+      {#if mode === 'shares'}
+        <div class="page">{#if parts.shares}<parts.shares {version} onreveal={reveal} onerror={(m) => (error = m)} />{/if}</div>
+      {:else if mode === 'logs'}
+        <div class="page">{#if parts.logs}<parts.logs {version} onerror={(m) => (error = m)} />{/if}</div>
+      {:else if homeless}
+        <div class="empty welcome">
+          <Icon name="storage" size={44} />
+          <p>Noch kein Speicher verbunden</p>
+          <small>Verbinde einen SFTP-, FTP- oder WebDAV-Server{telegramOut ? ' oder dein Telegram-Konto' : ''}, um loszulegen.</small>
+          <div class="starts">
+            <button class="primary" onclick={() => openSettings('storages', { add: true })}><Icon name="plus" size={17} />Speicher hinzufügen</button>
+            {#if telegramOut}<button class="secondary" onclick={onconnect}><Icon name="plane" size={17} />Mit Telegram verbinden</button>{/if}
           </div>
-        {:else if view === 'details'}
-          <table class:thumbs={hasThumbs} style="min-width:{tableWidth}px">
-            <thead>
-              <tr oncontextmenu={showColumnMenu}>
-                <th aria-sort={sort.key === 'name' ? (sort.dir > 0 ? 'ascending' : 'descending') : undefined}>{@render sortHead('name', 'Name')}</th>
-                {#each shownColumns as col (col.key)}
-                  <th class:right={col.right} style="width:{widthOf(col)}px" aria-sort={sort.key === col.key ? (sort.dir > 0 ? 'ascending' : 'descending') : undefined}>
-                    {@render sortHead(col.key, columnLabel(col))}
-                    <!-- svelte-ignore a11y_no_static_element_interactions -->
-                    <span class="grip" onpointerdown={(e) => startResize(e, col)}></span>
-                  </th>
-                {/each}
-              </tr>
-            </thead>
-            <tbody>
-              {#each sorted as node (node.id)}
-                <tr
-                  id="item-{node.id}"
-                  class:selected={selected.has(node.id)}
-                  class:cut={clipboard.includes(node.id)}
-                  draggable={canEdit}
-                  onclick={(e) => clickItem(e, node)}
-                  ondblclick={() => open(node)}
-                  oncontextmenu={(e) => showMenu(e, node)}
-                  ondragstart={(e) => onDragStart(e, node)}
-                  ondragover={(e) => { if (node.isDir && !hasFiles(e)) e.preventDefault() }}
-                  ondrop={(e) => dropOnFolder(e, node)}
-                >
-                  <td class="c-name">
-                    <div class="cell">
-                      <span class="pic"><FileIcon {node} size={node.thumb ? 40 : 22} thumb /></span><span class="label" title={node.name}>{node.name}</span>
-                      {#if node.shared}<i class="shared" title="Wird geteilt"><Icon name="link" size={15} /></i>{/if}
-                    </div>
-                  </td>
-                  {#each shownColumns as col (col.key)}
-                    <td class:right={col.right} class:mono={col.mono} class:bad={col.key === 'state' && (node.verifyStatus === 'bad' || node.state === 'failed')} title={col.text(node)}>{col.text(node)}</td>
-                  {/each}
-                </tr>
-              {/each}
-              {#each unfinishedRows as row (row.key)}
-                <tr class="tmp">
-                  <td class="c-name" colspan={windowWidth < 760 ? shownColumns.length + 1 : 1}>
-                    <div class="cell">
-                      <span class="pic"><FileIcon node={{ name: row.name, isDir: false, encrypted: row.encrypted }} size={22} /></span><span class="label">{row.name}<span class="ext">.tmp</span></span>
-                      {#if windowWidth < 760}{@render uploadActions(row)}{/if}
-                    </div>
-                  </td>
-                  {#if windowWidth >= 760}
-                    <td colspan={Math.max(1, shownColumns.length)}>
-                      <div class="tmp-line">
-                        <progress max={row.size || 1} value={row.received}></progress>
-                        <span class="tmp-text" title={rowState(row)}>{rowState(row)}</span>
-                        {@render uploadActions(row)}
-                      </div>
-                    </td>
-                  {/if}
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        {:else}
-          <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-          <div class="grid">
-            {#each sorted as node (node.id)}
-              <button
-                id="item-{node.id}"
-                class="tile"
-                class:selected={selected.has(node.id)}
-                class:cut={clipboard.includes(node.id)}
-                draggable={canEdit}
-                title={node.name}
-                onclick={(e) => clickItem(e, node)}
-                ondblclick={() => open(node)}
-                oncontextmenu={(e) => showMenu(e, node)}
-                ondragstart={(e) => onDragStart(e, node)}
-                ondragover={(e) => { if (node.isDir && !hasFiles(e)) e.preventDefault() }}
-                ondrop={(e) => dropOnFolder(e, node)}
-              >
-                <span class="media"><FileIcon {node} size={node.thumb ? 88 : 60} thumb /></span>
-                <span class="caption">{node.name}</span>
-                {#if node.shared}<i class="shared corner" title="Wird geteilt"><Icon name="link" size={15} /></i>{/if}
-              </button>
-            {/each}
-            {#each unfinishedRows as row (row.key)}
-              <div class="tile tmp" title={rowState(row)}>
-                <span class="media"><FileIcon node={{ name: row.name, isDir: false, encrypted: row.encrypted }} size={60} /></span>
-                <span class="caption">{row.name}<span class="ext">.tmp</span></span>
-                <progress max={row.size || 1} value={row.received}></progress>
-                {@render uploadActions(row)}
-              </div>
-            {/each}
-          </div>
-        {/if}
-      </div>
+        </div>
+      {:else if items.length === 0 && unfinishedRows.length === 0}
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div class="empty" oncontextmenu={(e) => showMenu(e, null)}>
+          {#if !loaded}
+            {#if slow}<p class="quiet">{mode === 'search' ? 'Wird gesucht …' : 'Wird geladen …'}</p>{/if}
+          {:else if loadFailed && error}
+            <Icon name={storage ? KINDS[storage.kind].icon : 'folder'} size={40} />
+            <p>Der Inhalt ist gerade nicht erreichbar.</p>
+            <button class="secondary" onclick={refreshAll}><Icon name="refresh" size={16} />Erneut versuchen</button>
+          {:else if mode === 'trash'}
+            <Icon name="trash" size={40} />
+            <p>Der Papierkorb ist leer.</p>
+          {:else if mode === 'search'}
+            <Icon name="search" size={40} />
+            <p>Keine Treffer.</p>
+          {:else}
+            <Icon name="folder" size={40} />
+            <p>Dieser Ordner ist leer.</p>
+            <small>Dateien hierher ziehen oder über „Hochladen“ auswählen.</small>
+          {/if}
+        </div>
+      {:else}
+        <FileList
+          bind:this={list}
+          bind:perRow
+          nodes={sorted}
+          pending={unfinishedRows}
+          {view}
+          {sort}
+          {selected}
+          cut={cutIds}
+          telegram={!here}
+          trash={mode === 'trash'}
+          draggable={canEdit}
+          onsort={sortBy}
+          onpick={pick}
+          onopen={open}
+          onmenu={showMenu}
+          oncolumns={columnMenu}
+          ondragstart={onDragStart}
+          candrop={canDrop}
+          ondropon={dropOn}
+          pendingText={rowState}
+          pendingActions={uploadActions}
+        />
+      {/if}
+      {#if slow && items.length}<div class="loading"></div>{/if}
       {#if dragging}
-        <div class="dropzone"><Icon name="upload" size={36} /><p>Hier ablegen, {encrypt ? 'wird verschlüsselt' : 'wird NICHT verschlüsselt'}</p></div>
+        <div class="dropzone"><Icon name="upload" size={36} /><p>Hier ablegen{here ? '' : encrypt ? ', wird verschlüsselt' : ', wird NICHT verschlüsselt'}</p></div>
       {/if}
     </main>
 
     <footer class="status">
-      {#if mode !== 'shares' && mode !== 'logs'}
-        <span>{items.length} {items.length === 1 ? 'Element' : 'Elemente'}</span>
+      {#if listed && !homeless}
+        <span>{items.length.toLocaleString('de-DE')} {items.length === 1 ? 'Element' : 'Elemente'}</span>
       {/if}
       {#if selection.length}
         <span class="picked-count">{selection.length} ausgewählt{totalSize ? `, ${formatSize(totalSize)}` : ''}</span>
       {/if}
       <span class="grow"></span>
-      {#if stats}
+      {#if stats && hasTelegram && !here}
+        {#if stats.corrupted}<span class="alarm">{stats.corrupted} beschädigt</span>{/if}
         <span
           class="stats"
-          title="Ordner: {stats.folders} · Verschlüsselt: {stats.encrypted} · Unverschlüsselt: {stats.plain} · Nicht geprüft: {stats.unverified} · Aktive Freigaben: {stats.shares} · Bei Telegram belegt: {formatSize(stats.stored)} · Papierkorb: {stats.trashFiles} Dateien, {formatSize(stats.trashSize)}"
-        >
-          <span>{stats.files} Dateien</span>
-          <span>{formatSize(stats.size)}</span>
-          <span class="s3">{stats.segments} Segmente</span>
-          <span class="s2">Papierkorb: {formatSize(stats.trashSize)}</span>
-          <span class="s2">Letzter Upload: {stats.lastUpload ? formatDate(stats.lastUpload) : 'noch keiner'}</span>
-          <span class="s3">Freigaben: {stats.shares}</span>
-        </span>
-        {#if stats.corrupted}<span class="alarm">{stats.corrupted} beschädigt</span>{/if}
+          title="Ordner: {stats.folders} · Verschlüsselt: {stats.encrypted} · Unverschlüsselt: {stats.plain} · Nicht geprüft: {stats.unverified} · Segmente: {stats.segments} · Bei Telegram belegt: {formatSize(stats.stored)} · Papierkorb: {stats.trashFiles} Dateien, {formatSize(stats.trashSize)} · Letzter Upload: {stats.lastUpload ? formatDate(stats.lastUpload) : 'noch keiner'}"
+        >{stats.files.toLocaleString('de-DE')} Dateien, {formatSize(stats.size)}</span>
+        {#if stats.speed && !telegramOut}<SpeedControl speed={stats.speed} onchange={poll} onerror={(msg) => (error = msg)} />{/if}
       {/if}
-      {#if stats?.speed}<SpeedControl speed={stats.speed} onchange={poll} onerror={(msg) => (error = msg)} />{/if}
-      <span class="sync" class:busy={pendingTotal} title={app.telegram?.user}>{pendingTotal ? `${pendingTotal} Übertragung${pendingTotal === 1 ? '' : 'en'} aktiv` : 'Alles synchron'}</span>
+      <span class="sync" class:busy={pendingTotal} class:bad={here && storage?.error} title={here ? storage?.error : app.telegram?.user}>
+        {pendingTotal ? `${pendingTotal} Übertragung${pendingTotal === 1 ? '' : 'en'} aktiv` : here && storage?.error ? 'Nicht erreichbar' : 'Bereit'}
+      </span>
     </footer>
   </div>
 </div>
 
-<UploadPanel {verify} onverifychange={poll} onerror={(msg) => (error = msg)} />
+<UploadPanel {verify} {storages} onverifychange={poll} onerror={(msg) => (error = msg)} />
 
 {#if menu}
   {#key menu}
-    <div class="menu" role="menu" tabindex="-1" use:placeMenu onclick={(e) => { if (menu.keep) e.stopPropagation() }} oncontextmenu={(e) => e.preventDefault()}>
-      {#if menu.title}<div class="menu-title">{menu.title}</div>{/if}
-      {#each menu.entries as entry, i (i)}
-        {#if entry.sep}
-          <hr />
-        {:else}
-          <button role={entry.checked ? 'menuitemcheckbox' : 'menuitem'} aria-checked={entry.checked?.()} class:danger={entry.danger} class:bold={entry.bold} onclick={entry.action}>
-            {#if entry.checked}
-              <span class="mi box" class:on={entry.checked()}>{#if entry.checked()}<Icon name="check" size={13} />{/if}</span>
-            {:else}
-              <span class="mi"><Icon name={entry.icon} /></span>
-            {/if}
-            <span class="text">{entry.label}</span>
-            {#if entry.keys}<kbd>{entry.keys}</kbd>{/if}
-          </button>
-        {/if}
-      {/each}
-    </div>
+    <Menu bind:this={menuView} {menu} onclose={() => (menu = null)} />
   {/key}
 {/if}
 
-{#if editing}
+{#if editing && parts.editor}
   {#key editing.id}
-    <Editor bind:this={editor} node={editing} onclose={() => (editing = null)} onsaved={() => load()} onopen={(n) => { load(); editing = n }} />
+    <parts.editor bind:this={editor} node={editing} onclose={() => (editing = null)} onsaved={() => load()} onopen={(n) => { load(); editing = n }} />
   {/key}
 {/if}
 
@@ -1238,7 +1265,7 @@
   <Dialog title={modal.title} onclose={() => (modal = null)}>
     <form class="form" onsubmit={(e) => { e.preventDefault(); submitModal(new FormData(e.target).get('value')) }}>
       <!-- svelte-ignore a11y_autofocus -->
-      <label>{modal.label}<input name="value" value={modal.value} required autofocus autocomplete="off" onfocus={(e) => e.target.select()} /></label>
+      <label>{modal.label}<input name="value" value={modal.value} required autofocus autocomplete="off" onfocus={(e) => { const dot = e.target.value.lastIndexOf('.'); e.target.setSelectionRange(0, dot > 0 ? dot : e.target.value.length) }} /></label>
       {#if modal.error}<p class="err" role="alert">{modal.error}</p>{/if}
       <div class="actions">
         <button type="submit" class="primary" disabled={modal.busy}>OK</button>
@@ -1255,20 +1282,20 @@
       <button class="secondary" onclick={() => (modal = null)}>Abbrechen</button>
     </div>
   </Dialog>
-{:else if modal?.type === 'preview'}
-  <Preview node={modal.node} onclose={() => (modal = null)} ondownload={() => download([modal.node])} />
-{:else if modal?.type === 'share'}
-  <ShareDialog node={modal.node} onclose={shareClosed} />
-{:else if modal?.type === 'props'}
-  <Properties node={modal.node} onclose={() => (modal = null)} onchange={refreshAll} />
-{:else if modal?.type === 'settings'}
-  <Settings {app} onclose={() => (modal = null)} />
+{:else if modal?.type === 'preview' && parts.preview}
+  <parts.preview node={modal.node} onclose={() => (modal = null)} ondownload={() => download([modal.node])} />
+{:else if modal?.type === 'share' && parts.share}
+  <parts.share node={modal.node} onclose={shareClosed} />
+{:else if modal?.type === 'props' && parts.props}
+  <parts.props node={modal.node} onclose={() => (modal = null)} onchange={refreshAll} />
+{:else if modal?.type === 'settings' && parts.settings}
+  <parts.settings {app} tab={modal.tab} start={modal.start} {onconnect} onopen={(id) => { modal = null; go(id) }} onclose={() => (modal = null)} />
 {/if}
 
 {#if conflict}
   {#key conflict}
     <Dialog title="Datei existiert bereits" onclose={() => answerConflict('skip')}>
-      <p>„{conflict.name}“ ist in diesem Ordner schon vorhanden. Die alte Version wandert beim Ersetzen in den Papierkorb.</p>
+      <p>„{conflict.name}“ ist in diesem Ordner schon vorhanden. {conflict.remote ? 'Beim Ersetzen wird die alte Version überschrieben.' : 'Die alte Version wandert beim Ersetzen in den Papierkorb.'}</p>
       <div class="actions">
         <button class="primary" onclick={() => answerConflict('replace')}>Ersetzen</button>
         <button class="secondary" onclick={() => answerConflict('skip')}>Überspringen</button>
@@ -1292,153 +1319,6 @@
   .only-narrow {
     display: none !important;
   }
-
-  /* Sidebar */
-  .nav {
-    width: 264px;
-    flex: none;
-    display: flex;
-    flex-direction: column;
-    min-height: 0;
-    padding: 0 12px 12px;
-    background: var(--surface);
-    border-right: 1px solid var(--line-strong);
-  }
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    height: 60px;
-    padding: 0 6px;
-    flex: none;
-  }
-  .brand strong {
-    flex: 1;
-    font-size: 16px;
-    font-weight: 700;
-    letter-spacing: -0.01em;
-  }
-  .nav h2 {
-    margin: 0;
-    padding: 6px 10px;
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--muted);
-  }
-  .tree {
-    flex: 1;
-    overflow: auto;
-    min-height: 60px;
-  }
-  .links {
-    padding-top: 6px;
-    margin-top: 6px;
-    border-top: 1px solid var(--line);
-    display: grid;
-    gap: 2px;
-    flex: none;
-  }
-  .link {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    width: 100%;
-    height: 36px;
-    padding: 0 10px;
-    border: 0;
-    border-radius: var(--radius);
-    background: none;
-    text-align: left;
-    cursor: pointer;
-  }
-  .link > :global(svg) {
-    color: var(--muted);
-    flex: none;
-  }
-  .link span {
-    flex: 1;
-  }
-  .link:hover {
-    background: var(--hover);
-  }
-  .link.active {
-    background: var(--accent);
-    color: var(--on-accent);
-    font-weight: 600;
-  }
-  .link.active > :global(svg) {
-    color: inherit;
-  }
-  .count {
-    min-width: 24px;
-    padding: 1px 7px;
-    border-radius: 99px;
-    background: var(--accent-soft);
-    color: var(--accent);
-    font-size: 12px;
-    font-weight: 600;
-    text-align: center;
-  }
-  .account {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 8px;
-    margin-top: 10px;
-    padding: 10px;
-    border: 1px solid var(--line);
-    border-radius: var(--radius-l);
-    background: var(--surface-2);
-    flex: none;
-  }
-  .who {
-    grid-column: 1 / -1;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-width: 0;
-  }
-  .who i {
-    display: grid;
-    place-items: center;
-    width: 34px;
-    height: 34px;
-    flex: none;
-    border-radius: 50%;
-    background: var(--accent);
-    color: var(--on-accent);
-    font-style: normal;
-    font-weight: 700;
-  }
-  .who div {
-    display: grid;
-    min-width: 0;
-    line-height: 1.3;
-  }
-  .who strong,
-  .who small {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .who small {
-    color: var(--muted);
-    font-size: 12px;
-  }
-  .account button {
-    height: 34px;
-    padding: 0 6px;
-    gap: 6px;
-    font-size: 13px;
-  }
-  .scrim {
-    position: fixed;
-    inset: 0;
-    z-index: 35;
-    border: 0;
-    background: rgb(8 16 28 / 0.5);
-  }
-
-  /* Path, search and actions */
   .main {
     flex: 1;
     min-width: 0;
@@ -1446,11 +1326,13 @@
     flex-direction: column;
     container: main / inline-size;
   }
+
+  /* Path and search */
   .address {
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 11px 14px 0;
+    padding: 9px 12px 0;
     flex: none;
   }
   .steps {
@@ -1463,8 +1345,8 @@
     height: var(--control);
     display: flex;
     align-items: center;
-    gap: 2px;
-    padding: 0 6px;
+    gap: 1px;
+    padding: 0 2px 0 5px;
     border: 1px solid var(--line-strong);
     border-radius: var(--radius);
     background: var(--surface);
@@ -1475,20 +1357,33 @@
     flex: none;
   }
   .crumb {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    height: 28px;
+    padding: 0 8px;
     border: 0;
+    border-radius: var(--radius-s);
     background: none;
     color: var(--muted);
-    padding: 3px 8px;
-    border-radius: var(--radius-s);
-    cursor: pointer;
     white-space: nowrap;
+    cursor: pointer;
+  }
+  .crumb :global(svg) {
+    flex: none;
+  }
+  .crumb span,
+  .crumb.static {
     overflow: hidden;
     text-overflow: ellipsis;
-    min-width: 0;
   }
   button.crumb:hover {
     background: var(--hover);
     color: var(--text);
+  }
+  .crumb:focus-visible {
+    outline-offset: -2px;
   }
   .crumb.here,
   .crumb.static {
@@ -1499,11 +1394,26 @@
     flex-shrink: 0.3;
   }
   .crumb.static {
+    display: block;
+    line-height: 28px;
     cursor: default;
+  }
+  .reload {
+    width: 32px;
+    height: 32px;
+    color: var(--muted);
+  }
+  .reload.busy :global(svg) {
+    animation: turn 0.9s linear infinite;
+  }
+  @keyframes turn {
+    to {
+      transform: rotate(360deg);
+    }
   }
   .search {
     position: relative;
-    width: 240px;
+    width: 250px;
     flex: none;
     color: var(--muted);
   }
@@ -1519,11 +1429,13 @@
     padding-left: 36px;
     color: var(--text);
   }
+
+  /* Actions */
   .toolbar {
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 10px 14px 12px;
+    padding: 8px 12px 9px;
     flex: none;
     overflow-x: auto;
     scrollbar-width: none;
@@ -1536,90 +1448,91 @@
   }
   .toolbar .primary,
   .toolbar .secondary {
-    padding: 0 13px;
+    height: 34px;
+    padding: 0 12px;
+    gap: 7px;
   }
-  .create {
-    display: flex;
-    gap: 8px;
-  }
-  .mode[aria-pressed='true'] {
-    border-color: var(--accent);
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-  .mode.plain {
-    border-color: var(--warning);
-    background: color-mix(in srgb, var(--warning) 16%, var(--surface));
-    color: var(--warning-text);
-  }
-  .warnish:not(:disabled) {
-    color: var(--danger);
-  }
-  .group {
-    display: inline-flex;
-    flex: none;
-    height: var(--control);
-    border: 1px solid var(--control-line);
-    border-radius: var(--radius);
-    background: var(--surface);
-    box-shadow: var(--shadow-sm);
-    overflow: hidden;
-  }
-  .group button {
-    display: grid;
-    place-items: center;
-    width: 38px;
-    padding: 0;
-    border: 0;
-    border-left: 1px solid var(--line);
-    background: none;
-    cursor: pointer;
-  }
-  .group button:first-child {
-    border-left: 0;
-  }
-  .group button:hover:not(:disabled, .on) {
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-  .group button:focus-visible {
-    outline-offset: -3px;
-    border-radius: var(--radius);
-  }
-  .group button:disabled {
-    color: color-mix(in srgb, var(--muted) 55%, transparent);
-    cursor: default;
-  }
-  .group button.on {
-    background: var(--accent);
-    color: var(--on-accent);
-  }
-  .group button.danger:not(:disabled) {
-    color: var(--danger);
-  }
-  .shared-banner,
-  .error {
+  .create,
+  .selection {
     display: flex;
     align-items: center;
     gap: 8px;
-    margin: 0 14px 10px;
-    padding: 6px 8px 6px 16px;
+  }
+  .selection {
+    gap: 1px;
+  }
+  .create + .selection {
+    padding-left: 8px;
+    border-left: 1px solid var(--line-strong);
+  }
+  .act {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 34px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: var(--radius);
+    background: none;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .act:hover {
+    background: var(--hover);
+  }
+  .act:focus-visible {
+    outline-offset: -2px;
+  }
+  .act > :global(svg) {
+    color: var(--muted);
+  }
+  .act.danger,
+  .act.danger > :global(svg) {
+    color: var(--danger);
+  }
+  .act.count,
+  .act.count > :global(svg) {
+    color: var(--accent);
+  }
+  .act.mode > :global(svg) {
+    color: var(--accent);
+  }
+  .act.mode.plain,
+  .act.mode.plain > :global(svg) {
+    color: var(--warning-text);
+  }
+  .toolbar .icon {
+    width: 34px;
+    height: 34px;
+    color: var(--muted);
+  }
+  .toolbar .icon + .icon {
+    margin-left: -6px;
+  }
+
+  .banner {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 0 12px 9px;
+    padding: 5px 6px 5px 14px;
     border: 1px solid var(--selected-line);
     border-radius: var(--radius);
     background: var(--selected);
     flex: none;
   }
-  .address + .error {
-    margin-top: 10px;
-  }
-  .shared-banner {
-    flex-wrap: wrap;
-  }
-  .shared-banner span {
+  .banner span {
     flex: 1 1 200px;
+    padding: 4px 0;
+    overflow-wrap: anywhere;
+  }
+  .address + .banner {
+    margin-top: 9px;
   }
   .error {
-    justify-content: space-between;
+    flex-wrap: nowrap;
     border-color: var(--danger);
     background: color-mix(in srgb, var(--danger) 12%, var(--surface));
   }
@@ -1629,231 +1542,37 @@
     flex: 1;
     min-height: 0;
     position: relative;
-    margin: 0 14px;
+    margin: 0 12px;
     border: 1px solid var(--line-strong);
     border-radius: var(--radius-l);
     background: var(--surface);
     overflow: hidden;
   }
   .address + .pane {
-    margin-top: 12px;
+    margin-top: 9px;
   }
-  .scroll {
+  .page {
     height: 100%;
     overflow: auto;
   }
-  table {
-    width: 100%;
-    border-collapse: separate;
-    border-spacing: 0;
-    table-layout: fixed;
-  }
-  th {
-    position: sticky;
-    top: 0;
-    z-index: 1;
-    background: var(--surface-2);
-    border-bottom: 1px solid var(--line-strong);
-    text-align: left;
-    font-weight: 600;
-    color: var(--muted);
-    padding: 0;
-  }
-  th button {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    width: 100%;
-    height: 38px;
-    padding: 0 12px;
-    border: 0;
-    background: none;
-    color: inherit;
-    font-size: 13px;
-    font-weight: 600;
-    cursor: pointer;
-    white-space: nowrap;
-    overflow: hidden;
-  }
-  th button span {
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  th button:hover {
-    color: var(--text);
-    background: var(--hover);
-  }
-  th button:focus-visible {
-    outline-offset: -3px;
-  }
-  th:first-child button {
-    padding-left: 18px;
-  }
-  th.right button {
-    justify-content: flex-end;
-  }
-  .arrow {
-    display: inline-flex;
-    flex: none;
-    color: var(--accent);
-  }
-  .arrow.desc {
-    transform: rotate(180deg);
-  }
-  .grip {
+  .loading {
     position: absolute;
-    top: 0;
-    right: -4px;
-    width: 9px;
-    height: 100%;
-    cursor: col-resize;
-    z-index: 2;
-    touch-action: none;
+    inset: 0 0 auto;
+    z-index: 4;
+    height: 2px;
+    background: linear-gradient(90deg, transparent, var(--accent), transparent) 0 0 / 40% 100% no-repeat;
+    animation: slide 1s linear infinite;
   }
-  .grip::after {
-    content: '';
-    position: absolute;
-    inset: 10px 4px;
-    background: var(--line-strong);
-  }
-  .grip:hover::after {
-    inset: 4px 3px;
-    background: var(--accent);
-  }
-  /* The last handle would otherwise stick out and cause a scrollbar. */
-  th:last-child .grip {
-    right: 0;
-  }
-  td {
-    height: 42px;
-    padding: 0 12px;
-    border-bottom: 1px solid var(--line);
-    color: var(--muted);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  td.right {
-    text-align: right;
-    font-variant-numeric: tabular-nums;
-  }
-  td.mono {
-    font: 12px Consolas, 'Cascadia Mono', monospace;
-  }
-  td.bad {
-    color: var(--danger);
-    font-weight: 600;
-  }
-  td.c-name {
-    padding-left: 18px;
-    color: var(--text);
-  }
-  tr {
-    cursor: default;
-  }
-  tbody tr:hover {
-    background: var(--hover);
-  }
-  tr.selected,
-  tbody tr.selected:hover {
-    background: var(--selected);
-  }
-  tr.selected td {
-    border-bottom-color: var(--selected-line);
-    color: var(--text);
-  }
-  tr.selected td.c-name {
-    box-shadow: inset 4px 0 0 var(--accent);
-  }
-  tr.cut,
-  .tile.cut {
-    opacity: 0.5;
-  }
-  .cell {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    min-width: 0;
-  }
-  .pic {
-    display: flex;
-    flex: none;
-    justify-content: center;
-  }
-  .thumbs .pic {
-    width: 40px;
-  }
-  .thumbs td {
-    height: 52px;
-  }
-  .label {
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .shared {
-    display: inline-flex;
-    flex: none;
-    color: var(--accent);
-    font-style: normal;
-  }
-  .shared.corner {
-    position: absolute;
-    top: 7px;
-    right: 7px;
-    padding: 4px;
-    border-radius: 50%;
-    background: var(--accent-soft);
-  }
-  .grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
-    gap: 8px;
-    padding: 14px;
-    align-content: start;
-    min-height: 100%;
-  }
-  .tile {
-    position: relative;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 8px;
-    padding: 12px 8px 10px;
-    border: 1px solid transparent;
-    border-radius: var(--radius-l);
-    background: none;
-    cursor: default;
-    min-width: 0;
-  }
-  .tile .media {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    width: 88px;
-    height: 88px;
-    flex: none;
-  }
-  .tile:hover {
-    background: var(--hover);
-    border-color: var(--line-strong);
-  }
-  .tile.selected {
-    background: var(--selected);
-    border-color: var(--accent);
-  }
-  .caption {
-    max-width: 100%;
-    overflow: hidden;
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow-wrap: anywhere;
-    text-align: center;
+  @keyframes slide {
+    from {
+      background-position-x: -70%;
+    }
+    to {
+      background-position-x: 170%;
+    }
   }
   .empty {
     height: 100%;
-    min-height: 240px;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -1862,14 +1581,30 @@
     padding: 16px;
     text-align: center;
     color: var(--muted);
-    /* Clicks and right clicks belong to the pane behind. */
-    pointer-events: none;
   }
   .empty p {
     margin: 4px 0 0;
     color: var(--text);
     font-size: 16px;
     font-weight: 600;
+  }
+  .empty p.quiet {
+    color: var(--muted);
+    font-size: 14px;
+    font-weight: 400;
+  }
+  .empty small {
+    max-width: 46ch;
+    font-size: 13.5px;
+  }
+  .empty button {
+    margin-top: 10px;
+  }
+  .starts {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
   }
   .dropzone {
     position: absolute;
@@ -1891,44 +1626,21 @@
     font-size: 16px;
     font-weight: 600;
   }
-  .tmp {
-    color: var(--muted);
-  }
-  .tmp .ext {
-    opacity: 0.7;
-  }
-  .tmp progress {
-    width: 120px;
-    flex: none;
-  }
-  .tile.tmp progress {
-    width: 100%;
-  }
-  .tmp-line {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
-  .tmp-text {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
   .tmp-actions {
     display: inline-flex;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: 6px;
+    align-items: center;
+    gap: 4px;
+    margin-left: auto;
     flex: none;
   }
-  .cell .tmp-actions {
-    margin-left: auto;
-    flex-wrap: nowrap;
-  }
   .tmp-actions button {
-    height: 30px;
-    padding: 0 10px;
+    height: 28px;
+  }
+  .tmp-actions .icon {
+    width: 28px;
+  }
+  .tmp-actions .secondary {
+    padding: 0 9px;
     font-size: 13px;
   }
 
@@ -1937,8 +1649,8 @@
     display: flex;
     align-items: center;
     gap: 16px;
-    height: 38px;
-    padding: 0 18px;
+    height: 34px;
+    padding: 0 16px;
     font-size: 12.5px;
     color: var(--muted);
     white-space: nowrap;
@@ -1947,12 +1659,6 @@
   .picked-count {
     color: var(--accent);
     font-weight: 600;
-  }
-  .stats {
-    display: flex;
-    gap: 16px;
-    min-width: 0;
-    overflow: hidden;
   }
   .alarm {
     color: var(--danger);
@@ -1970,6 +1676,9 @@
     border-radius: 50%;
     background: #2f9e62;
   }
+  .sync.bad::before {
+    background: var(--danger);
+  }
   .sync.busy::before {
     background: var(--accent);
     animation: pulse 1.4s ease-in-out infinite;
@@ -1978,97 +1687,6 @@
     50% {
       opacity: 0.3;
     }
-  }
-
-  /* Menus */
-  .menu {
-    position: fixed;
-    z-index: 50;
-    min-width: 230px;
-    max-width: min(320px, calc(100vw - 16px));
-    max-height: calc(100vh - 16px);
-    max-height: calc(100dvh - 16px);
-    overflow: auto;
-    padding: 6px;
-    background: var(--surface);
-    border: 1px solid var(--line-strong);
-    border-radius: var(--radius-l);
-    box-shadow: var(--shadow-lg);
-    outline: none;
-  }
-  .menu-title {
-    padding: 6px 10px 8px;
-    font-size: 12.5px;
-    font-weight: 600;
-    color: var(--muted);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .menu button {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    width: 100%;
-    height: 36px;
-    padding: 0 10px;
-    border: 0;
-    border-radius: var(--radius);
-    background: none;
-    text-align: left;
-    white-space: nowrap;
-    cursor: pointer;
-  }
-  .menu button:hover,
-  .menu button:focus-visible {
-    background: var(--accent-soft);
-    outline: none;
-  }
-  .menu button.danger {
-    color: var(--danger);
-  }
-  .menu button.danger:hover,
-  .menu button.danger:focus-visible {
-    background: color-mix(in srgb, var(--danger) 13%, var(--surface));
-  }
-  .menu button.bold {
-    font-weight: 650;
-  }
-  .menu .text {
-    flex: 1;
-  }
-  .menu kbd {
-    font: inherit;
-    font-size: 12px;
-    font-weight: 400;
-    color: var(--muted);
-  }
-  .mi {
-    display: inline-flex;
-    flex: none;
-    color: var(--muted);
-  }
-  .danger .mi {
-    color: inherit;
-  }
-  .mi.box {
-    align-items: center;
-    justify-content: center;
-    width: 18px;
-    height: 18px;
-    border: 1px solid var(--control-line);
-    border-radius: 5px;
-    background: var(--field);
-  }
-  .mi.box.on {
-    border-color: var(--accent);
-    background: var(--accent);
-    color: var(--on-accent);
-  }
-  .menu hr {
-    border: 0;
-    border-top: 1px solid var(--line);
-    margin: 6px 4px;
   }
 
   .form label {
@@ -2092,35 +1710,26 @@
     margin: 10px 0 0;
   }
 
-  @container main (max-width: 1240px) {
-    .check span,
-    .s3 {
+  @container main (max-width: 1180px) {
+    .toolbar.picked .act:not(.count) span {
       display: none;
     }
   }
-  @container main (max-width: 1100px) {
-    .toolbar:not(.bin) :is(.text-doc, .cols) span,
-    .s2 {
-      display: none;
-    }
+  @container main (max-width: 820px) {
     .search {
       width: 190px;
     }
-  }
-  @container main (max-width: 940px) {
-    .toolbar:not(.bin) .secondary:not(.mode) span {
+    /* With a selection its actions take the place of the ones for new files. */
+    .toolbar.picked .create {
       display: none;
     }
-  }
-  @container main (max-width: 840px) {
-    .toolbar:not(.bin) .secondary span {
-      display: none;
+    .create + .selection {
+      padding-left: 0;
+      border: 0;
     }
   }
   @container main (max-width: 640px) {
-    .toolbar .secondary span {
-      display: none;
-    }
+    .create .act span,
     .stats,
     .picked-count ~ .sync {
       display: none;
@@ -2129,27 +1738,6 @@
   @media (max-width: 760px) {
     .only-narrow {
       display: inline-grid !important;
-    }
-    .nav {
-      position: fixed;
-      inset: 0 auto 0 0;
-      z-index: 40;
-      width: min(310px, 86vw);
-      border-radius: 0 var(--radius-l) var(--radius-l) 0;
-      box-shadow: var(--shadow-lg);
-      overflow-y: auto;
-      transform: translateX(-105%);
-      visibility: hidden;
-      transition:
-        transform 0.16s ease-out,
-        visibility 0.16s;
-    }
-    .nav.open {
-      transform: none;
-      visibility: visible;
-    }
-    .tree {
-      min-height: 140px;
     }
     .address {
       flex-wrap: wrap;
@@ -2165,86 +1753,52 @@
       width: auto;
       min-width: 0;
     }
+    .forward,
+    .toolbar .cols {
+      display: none;
+    }
     .toolbar {
       padding: 8px;
-    }
-    /* With a selection its actions take the place of the ones for new files. */
-    .toolbar.picked .create,
-    .toolbar.picked .check,
-    .toolbar:not(.picked) .unpick,
-    .toolbar:not(.picked) .selection button:disabled,
-    .toolbar:not(.picked) .selection:not(:has(button:enabled)) {
-      display: none !important;
-    }
-    .toolbar .unpick {
-      display: inline-flex !important;
     }
     .pane {
       margin: 0 8px;
       border-radius: var(--radius);
     }
-    .address + .pane {
-      margin-top: 8px;
-    }
-    .shared-banner,
-    .error {
+    .banner {
       margin: 0 8px 8px;
     }
     .status {
       gap: 10px;
       padding: 0 12px;
     }
-    td.c-name,
-    th:first-child button {
-      padding-left: 12px;
-    }
   }
-  /* Phones and tablets: finger-sized targets and larger text. */
+  /* Phones and tablets: finger-sized targets. */
   @media (pointer: coarse) {
-    .link {
-      height: 48px;
-      gap: 14px;
+    .crumb {
+      height: 40px;
     }
-    .account button {
-      height: 44px;
-      font-size: 15px;
+    .crumb.static {
+      line-height: 40px;
     }
+    .toolbar .primary,
     .toolbar .secondary,
-    .toolbar .primary {
-      min-width: 46px;
-    }
-    .group button {
-      width: 46px;
-    }
-    th button {
-      height: 42px;
-    }
-    td {
-      height: 56px;
-    }
-    .grid {
-      grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
-    }
-    .status {
+    .toolbar .icon,
+    .act {
       height: 44px;
-      font-size: 13px;
+      min-width: 44px;
+      justify-content: center;
     }
-    .menu button {
-      height: 48px;
-    }
-    .menu kbd {
-      display: none;
+    .reload,
+    .tmp-actions .icon {
+      width: 40px;
+      height: 40px;
     }
     .tmp-actions button {
       height: 40px;
     }
-  }
-  /* On a phone a menu is a sheet at the bottom, within reach of the thumb. */
-  @media (pointer: coarse) and (max-width: 760px) {
-    .menu {
-      inset: auto 8px 8px !important;
-      max-width: none;
-      box-shadow: 0 0 0 100vmax rgb(8 16 28 / 0.45);
+    .status {
+      height: 44px;
+      font-size: 13px;
     }
   }
 </style>

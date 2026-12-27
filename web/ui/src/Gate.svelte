@@ -3,7 +3,8 @@
   import FileIcon from './FileIcon.svelte'
   import { isApp, onMessage, send } from './native.js'
 
-  let { state: app, onchange } = $props()
+  // onskip() goes on without Telegram.
+  let { state: app, onchange, onskip } = $props()
 
   let f = $state({ setupCode: '', username: '', password: '', passphrase: '', passphrase2: '', code: '', phone: '', tgCode: '', tgPassword: '' })
   let error = $state('')
@@ -167,6 +168,10 @@
     {#if bio}
       <button type="button" class="secondary bio" onclick={() => send({ type: 'bio', step })}>Mit Fingerabdruck</button>
     {/if}
+    {#if ['phone', 'code', 'password', 'connecting'].includes(step)}
+      <button type="button" class="skip" onclick={onskip}>Ohne Telegram weiter</button>
+      <p class="hint">Du kannst auch nur eigene SFTP-, FTP- oder WebDAV-Server verwenden und Telegram später verbinden.</p>
+    {/if}
   </form>
 </main>
 
@@ -227,6 +232,25 @@
   }
   .bio {
     margin-top: 10px;
+  }
+  .skip {
+    display: block;
+    width: 100%;
+    margin: 14px 0 4px;
+    padding: 6px;
+    border: 0;
+    border-radius: var(--radius);
+    background: none;
+    color: var(--accent);
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .skip:hover {
+    background: var(--hover);
+  }
+  .skip + .hint {
+    margin: 0;
+    text-align: center;
   }
   .warn {
     padding: 10px 14px;

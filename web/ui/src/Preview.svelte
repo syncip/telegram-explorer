@@ -2,11 +2,12 @@
   import { formatSize, kindOf } from './api.js'
   import Dialog from './Dialog.svelte'
   import Icon from './Icon.svelte'
+  import { contentUrl } from './places.js'
 
   let { node, onclose, ondownload } = $props()
 
   const TEXT_LIMIT = 256 * 1024
-  const url = $derived(`/api/nodes/${node.id}/content?inline=1`)
+  const url = $derived(contentUrl(node, true))
   const kind = $derived(kindOf(node))
   const previewable = $derived(/^(image\/(png|jpeg|gif|webp)|video\/|audio\/)/.test(node.mime))
   const textual = $derived(node.mime.startsWith('text/plain') || ['code', 'doc'].includes(kind) && /\.(txt|md|csv|log|json|ya?ml|go|js|ts|py|sh|ps1|sql|xml|css|c|cpp|h|cs|java|rs)$/i.test(node.name))
@@ -20,7 +21,7 @@
       text = '' // an empty file has no range to ask for
       return
     }
-    fetch(`/api/nodes/${node.id}/content`, { headers: { Range: `bytes=0-${TEXT_LIMIT - 1}` } })
+    fetch(contentUrl(node), { headers: { Range: `bytes=0-${TEXT_LIMIT - 1}` } })
       .then(async (r) => {
         if (!r.ok) throw new Error((await r.json().catch(() => null))?.error ?? `Fehler ${r.status}`)
         text = await r.text()

@@ -10,7 +10,6 @@ import (
 
 	"telegram-explorer/internal/files"
 	"telegram-explorer/internal/store"
-	"telegram-explorer/internal/telegram"
 )
 
 const (
@@ -48,6 +47,8 @@ func (s *Server) CloseStreams() {
 //	files  {v}                        files, folders or shares changed
 //	stats  {...stats, speed}          totals or transfer speed changed
 //	jobs   [...]                      upload queue changed
+//	transfers [...]                   transfers between storages changed
+//	remotes [...]                     other storages, their state or content changed
 //	verify {...}                      check progress changed
 //	ping   {}                         every 20 seconds
 //	logout {}                         the session ended
@@ -93,10 +94,8 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) error {
 	for {
 		locked := s.Engine.Vault() == nil
 		state := map[string]any{"locked": locked}
-		if s.Telegram == nil {
-			state["telegram"] = telegram.Status{Step: telegram.StepReady, User: "Lokaler Testspeicher"}
-		} else if !locked {
-			state["telegram"] = s.Telegram.Status()
+		if st, ok := s.telegramStatus(); ok {
+			state["telegram"] = st
 		}
 		if err := send("state", state); err != nil {
 			return nil
@@ -119,7 +118,17 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) error {
 			if err != nil {
 				return nil
 			}
+			transfers, err := s.Remotes.Transfers()
+			if err != nil {
+				return nil
+			}
+			remotes, err := s.Remotes.List()
+			if err != nil {
+				return nil
+			}
 			if send("jobs", jobs) != nil ||
+				send("transfers", transfers) != nil ||
+				send("remotes", remotes) != nil ||
 				send("verify", s.Engine.VerifyState()) != nil ||
 				send("stats", struct {
 					*store.Stats

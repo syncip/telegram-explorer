@@ -3,6 +3,7 @@ package files
 import (
 	"context"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -13,6 +14,16 @@ const MaxAutoLock = 30 * 24 * 60
 
 // Touch records that somebody uses the storage.
 func (e *Engine) Touch() { e.lastUse.Store(time.Now().Unix()) }
+
+// Hold counts a running download as use until release is called.
+func (e *Engine) Hold() (release func()) {
+	e.Touch()
+	e.readers.Add(1)
+	return sync.OnceFunc(func() {
+		e.readers.Add(-1)
+		e.Touch()
+	})
+}
 
 // AutoLock returns after how many idle minutes the server locks; 0 is never.
 func (e *Engine) AutoLock() int { return e.number(autoLockSetting, 0) }
@@ -37,7 +48,7 @@ func (e *Engine) idle(now time.Time) bool {
 	if minutes == 0 || now.Unix()-e.lastUse.Load() < int64(minutes)*60 {
 		return false
 	}
-	if e.readers.Load() > 0 || e.VerifyState().Running {
+	if e.readers.Load() > 0 || e.VerifyState().Running || e.Busy != nil && e.Busy() {
 		return false
 	}
 	jobs, err := e.Store.Jobs()
